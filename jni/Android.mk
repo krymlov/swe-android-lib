@@ -1,7 +1,7 @@
 LOCAL_PATH := $(call my-dir)
 include $(CLEAR_VARS)
 
-LOCAL_MODULE := swe-2.10.03j6f
+LOCAL_MODULE := swe-2.10.04
 
 # -O2 is here for one reason: ndk-build defaults LOCAL_ARM_MODE to thumb, and its thumb release
 # preset is "-mthumb -Oz -DNDEBUG" (build/core/toolchains/arm-linux-androideabi-clang/setup.mk),

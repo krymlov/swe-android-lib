@@ -8,14 +8,14 @@
 
 ## Що це
 
-AAR з нативною Swiss Ephemeris 2.10.03 (модуль `swe-2.10.03j6f`, чотири ABI) і JNI-обгорткою
+AAR з нативною Swiss Ephemeris 2.10.04 (модуль `swe-2.10.04` з 01.12.2026, чотири ABI) і JNI-обгорткою
 `jni/swejni.c` / `jni/swejni.h` для `swisseph.SwephExp` з `swe-java-api`. Збірка —
 `ndk-build` (NDK) у корені, далі gradle.
 
 ## Стан `jni/`
 
-* `sweph.c` / `sweph.h` = `swisseph-2026` (upstream `c69c14a` + `segfix.patch`), решта файлів
-  бібліотеки = upstream `c69c14a` (коміти `c0e554a`, `45de244`, запушено). Перевірка —
+* 01.12.2026: усі файли бібліотеки = `swisseph-2026` `main` (upstream master `6cf69dd`/`06678c7`, 2.10.04,
+  без наших змін), `sefstars.txt` — з `swisseph-2026/ephe`; скрипт `tools/sync_jni_s26.py` у swisseph-2026. Перевірка —
   `python tools/jni_status.py <swe-android-lib>/jni` у swisseph-2026.
 * TLS-виправлення для MinGW (`sweodef.h`) тут не потрібне: NDK clang не визначає ні `WIN32`, ні
   `__MINGW32__`, тож TLS — `__thread`.
