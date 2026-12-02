@@ -31,11 +31,25 @@
  * swe_calc() and everything built on it report a fallback to Moshier ("... using Moshier eph.")
  * as a warning with a non-negative retc, exactly as the C API and the pure-Java port do. Until
  * 2026-11-23 most wrappers appended serr only when retc <= ERR, so through the native engine
- * that warning never reached the caller. serr is zeroed at declaration, so an empty buffer
- * means Swiss Ephemeris had nothing to say.
+ * that warning never reached the caller.
+ *
+ * The StringBuilder is the caller's char *serr, with the C semantics of an output buffer
+ * (2026-12-02): the C function starts from what the builder holds, and the builder ends up
+ * holding what the C buffer holds afterwards. So swe_calc() and the others that begin with
+ * "*serr = '\0'" clear a warning left by an earlier call, a function that never touches serr
+ * leaves it as it was, and one that strcat()s appends to it - as with the C API and the
+ * pure-Java port. Until then serr started empty and was only appended to the builder, so a
+ * builder reused across calls kept stale warnings (swetest -jplhor printed the warning of the
+ * SE_ECL_NUT call of its header, swetest64 does not). The builder is rewritten only when the
+ * C buffer changed, so a call that leaves serr alone costs one length() call.
  */
-#define DEFINE_CHAR_SERR char serr[AS_MAXCH]; *serr = '\0';
-#define ERR_BUILDER_APPEND_IF_SERR if (*serr != '\0' && NULL != errBuilder) appendToBuilder(env, serr, errBuilder);
+#define DEFINE_CHAR_SERR char serr[AS_MAXCH], serr_in_[AS_MAXCH]; \
+    builderToChars(env, errBuilder, serr, AS_MAXCH); strcpy(serr_in_, serr);
+#define ERR_BUILDER_APPEND_IF_SERR \
+    if (NULL != errBuilder && 0 != strcmp(serr, serr_in_)) {   \
+        emptyBuilder(env, errBuilder);                           \
+        if (*serr != '\0') appendToBuilder(env, serr, errBuilder); \
+    }
 
 #define GET_DOUBLE_ARRAY_ELEMENTS(IS_COPY, JDOUBLE_ARRAY, ELEMENTS)\
     jboolean IS_COPY = JNI_FALSE;                                              \
@@ -182,6 +196,39 @@ void appendToBuilder(JNIEnv *env, char *chArray, jobject builder) {
 
     // Call the StringBuilder object's append method
     (*env)->CallObjectMethod(env, builder, mid, jArray);
+}
+
+/* java.lang.StringBuilder is final and loaded by the bootstrap loader, so its method IDs stay
+ * valid for the life of the VM; caching them is safe, and a race only stores the same value. */
+static jmethodID sbLength_ = NULL, sbToString_ = NULL;
+
+/*
+ * The builder's contents into buf (at most size - 1 bytes, always terminated), "" for an
+ * empty or NULL builder: the caller's serr as the C function would see it - see
+ * DEFINE_CHAR_SERR.
+ */
+void builderToChars(JNIEnv *env, jobject builder, char *buf, size_t size) {
+    *buf = '\0';
+    if (NULL == builder) return;
+    if (NULL == sbLength_ || NULL == sbToString_) {
+        jclass clazz = (*env)->GetObjectClass(env, builder);
+        jmethodID len = (*env)->GetMethodID(env, clazz, "length", "()I");
+        jmethodID str = (*env)->GetMethodID(env, clazz, "toString", "()Ljava/lang/String;");
+        (*env)->DeleteLocalRef(env, clazz);
+        if (NULL == len || NULL == str) return;
+        sbLength_ = len;
+        sbToString_ = str;
+    }
+    if (0 == (*env)->CallIntMethod(env, builder, sbLength_)) return;
+    jstring s = (jstring) (*env)->CallObjectMethod(env, builder, sbToString_);
+    if (NULL == s) return;
+    const char *c = (*env)->GetStringUTFChars(env, s, NULL);
+    if (NULL != c) {
+        strncpy(buf, c, size - 1);
+        buf[size - 1] = '\0';
+        (*env)->ReleaseStringUTFChars(env, s, c);
+    }
+    (*env)->DeleteLocalRef(env, s);
 }
 
 /*
