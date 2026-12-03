@@ -32,7 +32,21 @@ AAR з нативною Swiss Ephemeris 2.10.04 (модуль `swe-2.10.04` з 0
 * Перевірка компіляції чотирьох ABI —
   `python tools/android/ndk_compile_check.py <swe-android-lib>/jni` у swisseph-2026.
 
-## Огляд `swejni.c` / `swejni.h` (21.10) — правки ще не внесено
+## Захищений міст `swejni.c` (03.12.2026) — те саме в `swe-jni-lib/src`
+
+Генерується: `python tools/jni_harden.py <swejni.c>` у swisseph-2026 (пролог — `tools/jni_prologue.c`, таблиця масивів
+у скрипті); вихід — з `git show HEAD:src/swejni.c` (до 03.12). Що змінено:
+* масиви `double[]` — через стековий буфер (`Get/SetDoubleArrayRegion`), null -> `NullPointerException` (де C не приймає NULL),
+  коротший за потрібне C -> `ArrayIndexOutOfBoundsException`, C не викликається; вхідні не копіюються назад; хвіст довшого
+  масиву не чіпається. Скалярні виходи (`revjul`, `*_to_utc`, `split_deg`, `denum`) — поблажливо, скільки влазить;
+* рядки: у C — UTF-8 (як дані й джерела SE), шляхи (`set_ephe_path`, `set_jpl_file`) — ANSI на Windows; з C — UTF-8,
+  якщо коректний, інакше ANSI (Windows) / Latin-1 (`newJString`), без `NewStringUTF` (CheckJNI більше не валить процес);
+* `JNI_OnLoad` кешує `StringBuilder` і класи винятків, перевірки `ExceptionCheck`, `DeleteLocalRef`; заголовок 2.10.04.
+Тест — `swe-java-api` `SwephBridgeTest` (8): стара DLL на ньому падає `EXCEPTION_ACCESS_VIOLATION`. Стан C — свій
+для кожного потоку (TLS): новий потік задає `swe_set_ephe_path` сам. AAR `swisseph:swe-android:2.10.04` у mavenLocal
+перевидано 03.12 (`gradlew.bat --offline publishToMavenLocal`, `.so` = `libs/`).
+
+## Огляд `swejni.c` / `swejni.h` (21.10) — внесено 03.12, див. вище
 
 Сигнатури узгоджені: `python tools/android/jni_check.py <swe-android-lib>/jni
 <swe-java-api>/src/main/java/swisseph/SwephExp.java` (у swisseph-2026) — Java `native`
@@ -94,5 +108,4 @@ AAR з нативною Swiss Ephemeris 2.10.04 (модуль `swe-2.10.04` з 0
 
 ## Відкрито
 
-* Огляд `swejni.c` вище — правки не внесено («потім зробимо», 21.10).
 * Інструментальні тести на пристрої не запускались.

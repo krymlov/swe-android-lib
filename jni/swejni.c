@@ -1,30 +1,235 @@
 /*
  * Author    Yura Krymlov
  * Created   2021-02
- * Version   2.10.03
+ * Version   2.10.04
  */
- 
+
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "swephexp.h"
 #include "swejni.h"
 
 /*
- * Every Get<Type>ArrayElements()/GetStringUTFChars() MUST be paired with the
- * matching Release...() call, no matter what the isCopy flag says. When the VM
- * does not copy (the usual case on ART) it pins the array instead, and a missing
- * Release leaves the object pinned forever - which on ART also keeps the moving
- * GC disabled. The IS_COPY argument is kept for documentation/debugging only.
+ * Arrays (2026-12-03). Every double[] goes through a stack buffer: Get<Type>ArrayRegion() in,
+ * Set<Type>ArrayRegion() out. Nothing is pinned or malloc()ed by the VM, input arrays are never
+ * copied back, and Swiss Ephemeris writes only into a buffer of the size its documentation asks
+ * to declare (BUF), never into the Java heap. Before the C call each argument is checked:
+ *      null            NullPointerException (C would dereference it and take the VM down),
+ *                      unless the C function accepts NULL there (OPT),
+ *      length < MIN    ArrayIndexOutOfBoundsException (MIN = the values C fills or reads),
+ * and the wrapper returns at once - the C function is not called. min(length, BUF) values are
+ * copied in and, for out-parameters, back, so values beyond what C writes keep the caller's
+ * contents and a longer array is never written past BUF. The pure-Java port throws the same
+ * exceptions for null and for a too short array.
  *
- * Release modes:
- *      0 (JNI_OK)  Copy the contents of the buffer back into array and free the buffer
- *      JNI_COMMIT  Copy the contents of the buffer back into array but do not free buffer
- *      JNI_ABORT   Free the buffer without copying back any changes
+ * Strings (2026-12-03). GetStringUTFChars() and NewStringUTF() speak modified UTF-8, which C
+ * does not: a Cyrillic ephemeris path did not open on Windows (fopen() takes the ANSI code page),
+ * and a serr with such a path in it was not valid modified UTF-8 (CheckJNI on Android aborts the
+ * process). Text goes to C as UTF-8 - what the data files and the sources of Swiss Ephemeris
+ * hold - and a path (swe_set_ephe_path, swe_set_jpl_file) in the ANSI code page on Windows;
+ * from C valid UTF-8 comes back as UTF-8, anything else as the ANSI code page (Windows) or
+ * Latin-1. See jstrToNative() and newJString().
  *
- * Mode 0 is used unconditionally for out-parameters so that the observable
- * behaviour is identical whether or not the VM decided to copy (e.g. under
- * CheckJNI, which always copies).
+ * Exceptions (2026-12-03). JNI calls other than the exception and Release ones are not allowed
+ * while an exception is pending; every helper below checks ExceptionCheck() first and does
+ * nothing then, and the wrappers return before the C call.
  */
+
+#define JSTR_BUF 2048  /* longest string passed to C, bytes with the terminating '\0' */
+
+/* java.lang.StringBuilder and the exception classes: global references and method IDs,
+ * taken in JNI_OnLoad (or on first use). The classes are loaded by the bootstrap loader,
+ * so the IDs stay valid for the life of the VM; a race only stores the same values. */
+static jclass sbClass_ = NULL, npeClass_ = NULL, aioobeClass_ = NULL;
+static jmethodID sbLength_ = NULL, sbToString_ = NULL, sbSetLength_ = NULL, sbAppend_ = NULL;
+
+static jclass globalClass(JNIEnv *env, const char *name) {
+    jclass local = (*env)->FindClass(env, name);
+    if (NULL == local) return NULL;
+    jclass global = (jclass) (*env)->NewGlobalRef(env, local);
+    (*env)->DeleteLocalRef(env, local);
+    return global;
+}
+
+static int initCache(JNIEnv *env) {
+    if (NULL != sbAppend_) return 1;
+    if (NULL == sbClass_) sbClass_ = globalClass(env, "java/lang/StringBuilder");
+    if (NULL == npeClass_) npeClass_ = globalClass(env, "java/lang/NullPointerException");
+    if (NULL == aioobeClass_) aioobeClass_ = globalClass(env, "java/lang/ArrayIndexOutOfBoundsException");
+    if (NULL == sbClass_ || NULL == npeClass_ || NULL == aioobeClass_) return 0;
+    sbLength_ = (*env)->GetMethodID(env, sbClass_, "length", "()I");
+    sbToString_ = (*env)->GetMethodID(env, sbClass_, "toString", "()Ljava/lang/String;");
+    sbSetLength_ = (*env)->GetMethodID(env, sbClass_, "setLength", "(I)V");
+    jmethodID append = (*env)->GetMethodID(env, sbClass_, "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
+    if (NULL == sbLength_ || NULL == sbToString_ || NULL == sbSetLength_ || NULL == append) return 0;
+    sbAppend_ = append;
+    return 1;
+}
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    JNIEnv *env = NULL;
+    (void) reserved;
+    if ((*vm)->GetEnv(vm, (void **) &env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
+    if (!initCache(env)) return JNI_ERR;
+    return JNI_VERSION_1_6;
+}
+
+static void throwNew(JNIEnv *env, jclass clazz, const char *msg) {
+    if (!(*env)->ExceptionCheck(env) && NULL != clazz) (*env)->ThrowNew(env, clazz, msg);
+}
+
+/* ---- strings ---------------------------------------------------------------------------- */
+
+/* UTF-16 -> UTF-8 into buf (always terminated, whole characters only, at most size - 1 bytes) */
+static void utf16ToUtf8(const jchar *w, jsize n, char *buf, size_t size) {
+    size_t o = 0;
+    for (jsize i = 0; i < n; i++) {
+        unsigned long c = w[i];
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < n && w[i + 1] >= 0xDC00 && w[i + 1] <= 0xDFFF) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (w[i + 1] - 0xDC00);
+            i++;
+        }
+        char t[4];
+        size_t k;
+        if (c < 0x80) { t[0] = (char) c; k = 1; }
+        else if (c < 0x800) { t[0] = (char) (0xC0 | (c >> 6)); t[1] = (char) (0x80 | (c & 0x3F)); k = 2; }
+        else if (c < 0x10000) { t[0] = (char) (0xE0 | (c >> 12)); t[1] = (char) (0x80 | ((c >> 6) & 0x3F));
+                                t[2] = (char) (0x80 | (c & 0x3F)); k = 3; }
+        else { t[0] = (char) (0xF0 | (c >> 18)); t[1] = (char) (0x80 | ((c >> 12) & 0x3F));
+               t[2] = (char) (0x80 | ((c >> 6) & 0x3F)); t[3] = (char) (0x80 | (c & 0x3F)); k = 4; }
+        if (o + k > size - 1) break;
+        memcpy(buf + o, t, k);
+        o += k;
+    }
+    buf[o] = '\0';
+}
+
+/*
+ * Java string -> C string into buf (always terminated, truncated to size - 1 bytes); NULL for a
+ * null string or when an exception is pending. UTF-8, as the text Swiss Ephemeris compares it
+ * with (sefstars.txt, seorbel.txt, its own sources) is; a file system path (path != 0) goes in
+ * the ANSI code page on Windows instead, because fopen() takes that.
+ */
+static const char *jstrToNative(JNIEnv *env, jstring s, char *buf, size_t size, int path) {
+    if (NULL == s || (*env)->ExceptionCheck(env)) return NULL;
+    *buf = '\0';
+    jsize n = (*env)->GetStringLength(env, s);
+    if (n > (jsize) size) n = (jsize) size;  /* one UTF-16 unit gives at least one byte */
+    jchar wsmall[256];
+    jchar *w = n <= 256 ? wsmall : (jchar *) malloc((size_t) n * sizeof(jchar));
+    if (NULL == w) return buf;
+    (*env)->GetStringRegion(env, s, 0, n, w);
+#ifdef _WIN32
+    if (path) {
+        int len = WideCharToMultiByte(CP_ACP, 0, (LPCWCH) w, n, buf, (int) size - 1, NULL, NULL);
+        buf[len > 0 ? len : 0] = '\0';
+    } else
+#endif
+    utf16ToUtf8(w, n, buf, size);
+    (void) path;
+    if (w != wsmall) free(w);
+    return buf;
+}
+
+/* UTF-8 -> UTF-16; an invalid sequence gives -1, or with lenient != 0 its first byte as Latin-1 */
+static jsize utf8ToUtf16(const char *s, size_t n, jchar *w, int lenient) {
+    const unsigned char *p = (const unsigned char *) s, *e = p + n;
+    jsize len = 0;
+    while (p < e) {
+        unsigned long c = *p;
+        int k = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : -1;
+        int ok = k >= 0 && p + k < e;
+        for (int j = 1; ok && j <= k; j++) ok = (p[j] & 0xC0) == 0x80;
+        if (ok && k > 0) {
+            c &= (unsigned long) (0x3F >> k);
+            for (int j = 1; j <= k; j++) c = (c << 6) | (p[j] & 0x3F);
+            ok = (k == 1 && c >= 0x80) || (k == 2 && c >= 0x800 && (c < 0xD800 || c > 0xDFFF))
+                 || (k == 3 && c >= 0x10000 && c <= 0x10FFFF);
+        }
+        if (!ok) {
+            if (!lenient) return -1;
+            w[len++] = (jchar) *p++;
+            continue;
+        }
+        p += k + 1;
+        if (c >= 0x10000) {  /* 4 bytes -> surrogate pair: room enough */
+            c -= 0x10000;
+            w[len++] = (jchar) (0xD800 + (c >> 10));
+            w[len++] = (jchar) (0xDC00 + (c & 0x3FF));
+        } else {
+            w[len++] = (jchar) c;
+        }
+    }
+    return len;
+}
+
+/*
+ * C string -> Java string; NULL for NULL or a pending exception. Valid UTF-8 is taken as UTF-8
+ * (names from the data files, the degree sign, "Vondrak" with its accent); anything else is a
+ * path or a message with a path in it: the ANSI code page on Windows, Latin-1 byte by byte
+ * elsewhere. NewStringUTF() would read invalid modified UTF-8 there (CheckJNI aborts).
+ */
+static jstring newJString(JNIEnv *env, const char *s) {
+    if (NULL == s || (*env)->ExceptionCheck(env)) return NULL;
+    size_t n = strlen(s);
+    jchar wsmall[256];
+    jchar *w = n <= 256 ? wsmall : (jchar *) malloc(n * sizeof(jchar));
+    if (NULL == w) return NULL;
+    jsize len = utf8ToUtf16(s, n, w, 0);
+    if (len < 0) {
+#ifdef _WIN32
+        len = n > 0 ? MultiByteToWideChar(CP_ACP, 0, s, (int) n, (LPWSTR) w, (int) n) : 0;
+#else
+        len = utf8ToUtf16(s, n, w, 1);
+#endif
+    }
+    jstring r = (*env)->NewString(env, w, len);
+    if (w != wsmall) free(w);
+    return r;
+}
+
+/* ---- StringBuilder ---------------------------------------------------------------------- */
+
+jstring getBuilderString(JNIEnv *env, jobject builder) {
+    if (NULL == builder || (*env)->ExceptionCheck(env) || !initCache(env)) return NULL;
+    jstring s = (jstring) (*env)->CallObjectMethod(env, builder, sbToString_);
+    return (*env)->ExceptionCheck(env) ? NULL : s;
+}
+
+void emptyBuilder(JNIEnv *env, jobject builder) {
+    if (NULL == builder || (*env)->ExceptionCheck(env) || !initCache(env)) return;
+    (*env)->CallVoidMethod(env, builder, sbSetLength_, 0);
+}
+
+void appendToBuilder(JNIEnv *env, const char *chArray, jobject builder) {
+    if (NULL == builder || NULL == chArray || (*env)->ExceptionCheck(env) || !initCache(env)) return;
+    jstring s = newJString(env, chArray);
+    if (NULL == s) return;
+    jobject r = (*env)->CallObjectMethod(env, builder, sbAppend_, s);
+    if (NULL != r) (*env)->DeleteLocalRef(env, r);
+    (*env)->DeleteLocalRef(env, s);
+}
+
+/*
+ * The builder's contents into buf (at most size - 1 bytes, always terminated), "" for an
+ * empty or NULL builder: the caller's serr as the C function would see it - see
+ * DEFINE_CHAR_SERR.
+ */
+void builderToChars(JNIEnv *env, jobject builder, char *buf, size_t size) {
+    *buf = '\0';
+    if (NULL == builder || (*env)->ExceptionCheck(env) || !initCache(env)) return;
+    jint n = (*env)->CallIntMethod(env, builder, sbLength_);
+    if ((*env)->ExceptionCheck(env) || 0 == n) return;
+    jstring s = (jstring) (*env)->CallObjectMethod(env, builder, sbToString_);
+    if (NULL == s) return;
+    jstrToNative(env, s, buf, size, 0);
+    (*env)->DeleteLocalRef(env, s);
+}
 
 /*
  * serr goes to Java whenever Swiss Ephemeris wrote something into it, whatever retc says:
@@ -51,33 +256,83 @@
         if (*serr != '\0') appendToBuilder(env, serr, errBuilder); \
     }
 
-#define GET_DOUBLE_ARRAY_ELEMENTS(IS_COPY, JDOUBLE_ARRAY, ELEMENTS)\
-    jboolean IS_COPY = JNI_FALSE;                                              \
-    jdouble* ELEMENTS = (NULL != JDOUBLE_ARRAY) ? (*env)->GetDoubleArrayElements(env, JDOUBLE_ARRAY, &IS_COPY) : NULL;
+/* ---- arrays ----------------------------------------------------------------------------- */
 
-#define RLZ_DOUBLE_ARRAY_ELEMENTS_OK(IS_COPY, JDOUBLE_ARRAY, ELEMENTS)\
-    (void) IS_COPY;                                                            \
-    if (NULL != ELEMENTS) (*env)->ReleaseDoubleArrayElements(env, JDOUBLE_ARRAY, ELEMENTS, 0);
+/*
+ * Checks a double[] argument and copies min(length, bufSize) values into buf (see the comment at
+ * the top). *n gets the number of values copied, 0 for an allowed null. Returns 0 when an
+ * exception is pending: the wrapper must return without calling C.
+ */
+static int dblArgIn(JNIEnv *env, jdoubleArray a, double *buf, jsize minLen, jsize bufSize,
+                    int optional, const char *what, jsize *n) {
+    *n = 0;
+    if ((*env)->ExceptionCheck(env)) return 0;
+    if (NULL == a) {
+        if (optional) return 1;
+        char msg[96];
+        snprintf(msg, sizeof msg, "%s is null", what);
+        throwNew(env, npeClass_, msg);
+        return 0;
+    }
+    jsize len = (*env)->GetArrayLength(env, a);
+    if (len < minLen) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "%s: length %d < %d", what, (int) len, (int) minLen);
+        throwNew(env, aioobeClass_, msg);
+        return 0;
+    }
+    *n = len < bufSize ? len : bufSize;
+    (*env)->GetDoubleArrayRegion(env, a, 0, *n, buf);
+    return !(*env)->ExceptionCheck(env);
+}
 
-#define RLZ_DOUBLE_ARRAY_ELEMENTS(IS_COPY, JDOUBLE_ARRAY, ELEMENTS)\
-    (void) IS_COPY;                                                            \
-    if (NULL != ELEMENTS) (*env)->ReleaseDoubleArrayElements(env, JDOUBLE_ARRAY, ELEMENTS, 0);
+/* double[] argument NAME (Java array JARR) through a stack buffer; RET is the wrapper's return
+ * value when the check fails (empty for void). NAME is NULL for an allowed null. */
+#define DBL_ARG(JARR, NAME, MIN, BUF, OPT, RET)                                         \
+    double NAME##_b_[BUF] = {0};                                                         \
+    jsize NAME##_n_ = 0;                                                                 \
+    if (!initCache(env) || !dblArgIn(env, JARR, NAME##_b_, (jsize) (MIN), (jsize) (BUF), \
+                                     OPT, #NAME, &NAME##_n_)) return RET;              \
+    double *NAME = (NULL != (JARR)) ? NAME##_b_ : NULL;
 
-#define GET_INT_ARRAY_ELEMENTS(IS_COPY, JINT_ARRAY, ELEMENTS) \
-    jboolean IS_COPY = JNI_FALSE;                                         \
-    jint * ELEMENTS = (NULL != JINT_ARRAY) ? (*env)->GetIntArrayElements(env, JINT_ARRAY, &IS_COPY) : NULL;
+/* out-parameter back to Java: the values copied in by DBL_ARG */
+#define DBL_PUT(JARR, NAME) \
+    if (NULL != NAME && NAME##_n_ > 0 && !(*env)->ExceptionCheck(env)) \
+        (*env)->SetDoubleArrayRegion(env, JARR, 0, NAME##_n_, NAME);
 
-#define RLZ_INT_ARRAY_ELEMENTS_OK(IS_COPY, JINT_ARRAY, ELEMENTS)\
-    (void) IS_COPY;                                                       \
-    if (NULL != ELEMENTS) (*env)->ReleaseIntArrayElements(env, JINT_ARRAY, ELEMENTS, 0);
+/* Length-aware writeback of COUNT values for the out-parameters that C fills through scalar
+ * pointers: a null array is skipped, a shorter one gets what fits. */
+static void putInts(JNIEnv *env, jintArray a, const int32 *src, jsize count) {
+    if (NULL == a || (*env)->ExceptionCheck(env)) return;
+    jint tmp[8];
+    jsize n = (*env)->GetArrayLength(env, a);
+    if (n > count) n = count;
+    if (n > 8) n = 8;
+    for (jsize i = 0; i < n; i++) tmp[i] = (jint) src[i];
+    if (n > 0) (*env)->SetIntArrayRegion(env, a, 0, n, tmp);
+}
 
-#define GET_STRING_UTF_CHARS(IS_COPY, JSTRING, CCSTRING)\
-    jboolean IS_COPY = JNI_FALSE;                                   \
-    const char* CCSTRING = (NULL != JSTRING) ? (*env)->GetStringUTFChars(env, JSTRING, &IS_COPY) : NULL;
+static void putDoubles(JNIEnv *env, jdoubleArray a, const double *src, jsize count) {
+    if (NULL == a || (*env)->ExceptionCheck(env)) return;
+    jsize n = (*env)->GetArrayLength(env, a);
+    if (n > count) n = count;
+    if (n > 0) (*env)->SetDoubleArrayRegion(env, a, 0, n, src);
+}
 
-#define RLZ_STRING_UTF_CHARS(IS_COPY, JSTRING, CCSTRING)\
-    (void) IS_COPY;                                                 \
-    if (NULL != CCSTRING) (*env)->ReleaseStringUTFChars(env, JSTRING, CCSTRING);
+#define PUT_INT_ARRAY(JINT_ARRAY, SOURCE, COUNT) putInts(env, JINT_ARRAY, (const int32 *) (SOURCE), (jsize) (COUNT));
+#define PUT_DBL_ARRAY(JDBL_ARRAY, SOURCE, COUNT) putDoubles(env, JDBL_ARRAY, (const double *) (SOURCE), (jsize) (COUNT));
+
+/* Java string JSTRING as a C string CCSTRING (NULL for null), converted by jstrToNative():
+ * UTF-8, or for a file system path the ANSI code page on Windows. */
+#define GET_STRING_UTF_CHARS(IS_COPY, JSTRING, CCSTRING) \
+    char CCSTRING##_b_[JSTR_BUF];                        \
+    const char *CCSTRING = jstrToNative(env, JSTRING, CCSTRING##_b_, JSTR_BUF, 0);
+
+#define GET_STRING_PATH_CHARS(IS_COPY, JSTRING, CCSTRING) \
+    char CCSTRING##_b_[JSTR_BUF];                         \
+    const char *CCSTRING = jstrToNative(env, JSTRING, CCSTRING##_b_, JSTR_BUF, 1);
+
+#define RLZ_STRING_UTF_CHARS(IS_COPY, JSTRING, CCSTRING) (void) CCSTRING;
 
 /* Bounded copy: swisseph writes the resolved name back into CHARS, so the
  * buffer must stay AS_MAXCH bytes long, but the incoming Java string may be
@@ -102,134 +357,11 @@
         CHARS[(SIZE) - 1] = '\0';                                \
     }
 
-/* Length-aware writeback for the fixed-size int/double out-parameters.
- * Guards against a null array reference and against a Java array that is
- * shorter than the number of values swisseph produced. */
-#define SET_INT_ARRAY_ELEMENTS(JINT_ARRAY, ELEMENTS, SOURCE, COUNT)          \
-    if (NULL != ELEMENTS) {                                                  \
-        jsize n_ = (*env)->GetArrayLength(env, JINT_ARRAY);                  \
-        if (n_ > (jsize)(COUNT)) n_ = (jsize)(COUNT);                        \
-        for (jsize i_ = 0; i_ < n_; i_++) ELEMENTS[i_] = (jint)(SOURCE)[i_]; \
-    }
-
-#define SET_DBL_ARRAY_ELEMENTS(JDBL_ARRAY, ELEMENTS, SOURCE, COUNT)             \
-    if (NULL != ELEMENTS) {                                                     \
-        jsize n_ = (*env)->GetArrayLength(env, JDBL_ARRAY);                     \
-        if (n_ > (jsize)(COUNT)) n_ = (jsize)(COUNT);                           \
-        for (jsize i_ = 0; i_ < n_; i_++) ELEMENTS[i_] = (jdouble)(SOURCE)[i_]; \
-    }
-
 #define BUILDER_APPEND_IF_DIFF(BUILDER, CCSTRING, CHARS)    \
     if (NULL != BUILDER && NULL != CCSTRING && 0 != strcmp(CCSTRING, CHARS)) { \
         emptyBuilder(env, BUILDER);                         \
         appendToBuilder(env, CHARS, BUILDER);               \
     }
-
-/*
- * JNIEXPORT void JNICALL Java_package_class_method
- * (JNIEnv *env, jclass clazz, jdoubleArray dblArray) {
- *      // The isArrayCopy variable boolean indicates whether
- *      // the copy of the primitive elements was a copy or not.
- *      jboolean isArrayCopy;
- *
- *      // If it is a copy, one must remember to free it before returning.
- *      jdouble* dblElements = (*env)->GetDoubleArrayElements(env, dblArray, &isArrayCopy);
- *
- *      // Also, if we made any changes to the array, we must copy it back to
- *      // the original one so that the changes are reflected in the original.
- *      // This is the purpose of the ReleaseDoubleArrayElements call.
- *      if (isArrayCopy == JNI_TRUE) (*env)->ReleaseDoubleArrayElements(env, dblArray, dblElements, JNI_OK);
- *
- *      Release Modes:
- *      JNI_OK      Copy the contents of the buffer back into array and free the buffer
- *      JNI_ABORT	Free the buffer without copying back any changes
- *      JNI_COMMIT	Copy the contents of the buffer back into array but do not free buffer
- * }
-*/
-
-jstring getBuilderString(JNIEnv *env, jobject builder) {
-    if (NULL == builder) return NULL;
-
-    // Obtain the Java StringBuilder class handle
-    jclass clazz = (*env)->GetObjectClass(env, builder);
-
-    // Obtain the method ID for the StringBuilder toString method
-    jmethodID mid = (*env)->GetMethodID(env, clazz, "toString", "()Ljava/lang/String;");
-
-    // If this method does not exist then return.
-    if (mid == 0) return NULL;
-
-    // Call the StringBuilder object's toString method
-    return (*env)->CallObjectMethod(env, builder, mid);
-}
-
-void emptyBuilder(JNIEnv *env, jobject builder) {
-    if (NULL == builder) return;
-
-    // Obtain the Java StringBuilder class handle
-    jclass clazz = (*env)->GetObjectClass(env, builder);
-
-    // Obtain the method ID for the StringBuilder setLength method
-    jmethodID mid = (*env)->GetMethodID(env, clazz, "setLength", "(I)V");
-
-    // If this method does not exist then return.
-    if (mid == 0) return;
-
-    // Call the StringBuilder object's setLength method
-    (*env)->CallVoidMethod(env, builder, mid, 0);
-}
-
-void appendToBuilder(JNIEnv *env, char *chArray, jobject builder) {
-    if (NULL == builder) return;
-
-    // Obtain the Java StringBuilder class handle
-    jclass clazz = (*env)->GetObjectClass(env, builder);
-
-    // Obtain the method ID for the StringBuilder append method
-    jmethodID mid = (*env)->GetMethodID(env, clazz, "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
-
-    // If this method does not exist then return.
-    if (mid == 0) return;
-
-    // Create a new Java String object for the given char Array
-    jstring jArray = (*env)->NewStringUTF(env, chArray);
-
-    // Call the StringBuilder object's append method
-    (*env)->CallObjectMethod(env, builder, mid, jArray);
-}
-
-/* java.lang.StringBuilder is final and loaded by the bootstrap loader, so its method IDs stay
- * valid for the life of the VM; caching them is safe, and a race only stores the same value. */
-static jmethodID sbLength_ = NULL, sbToString_ = NULL;
-
-/*
- * The builder's contents into buf (at most size - 1 bytes, always terminated), "" for an
- * empty or NULL builder: the caller's serr as the C function would see it - see
- * DEFINE_CHAR_SERR.
- */
-void builderToChars(JNIEnv *env, jobject builder, char *buf, size_t size) {
-    *buf = '\0';
-    if (NULL == builder) return;
-    if (NULL == sbLength_ || NULL == sbToString_) {
-        jclass clazz = (*env)->GetObjectClass(env, builder);
-        jmethodID len = (*env)->GetMethodID(env, clazz, "length", "()I");
-        jmethodID str = (*env)->GetMethodID(env, clazz, "toString", "()Ljava/lang/String;");
-        (*env)->DeleteLocalRef(env, clazz);
-        if (NULL == len || NULL == str) return;
-        sbLength_ = len;
-        sbToString_ = str;
-    }
-    if (0 == (*env)->CallIntMethod(env, builder, sbLength_)) return;
-    jstring s = (jstring) (*env)->CallObjectMethod(env, builder, sbToString_);
-    if (NULL == s) return;
-    const char *c = (*env)->GetStringUTFChars(env, s, NULL);
-    if (NULL != c) {
-        strncpy(buf, c, size - 1);
-        buf[size - 1] = '\0';
-        (*env)->ReleaseStringUTFChars(env, s, c);
-    }
-    (*env)->DeleteLocalRef(env, s);
-}
 
 /*
  * int32 swe_heliacal_ut(double tjdstart_ut, double *geopos, double *datm, double *dobs,
@@ -245,21 +377,19 @@ Java_swisseph_SwephExp_swe_1heliacal_1ut(JNIEnv *env, jclass swephexp,
                                          jdoubleArray dobsArray, jstring objectName, jint typeEvent, jint iflag,
                                          jdoubleArray dretArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, datmArray, datm)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy3, dobsArray, dobs)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy4, dretArray, dret)
+    DBL_ARG(geoposArray, geopos, 3, 3, 0, ERR)
+    DBL_ARG(datmArray, datm, 4, 8, 0, ERR)
+    DBL_ARG(dobsArray, dobs, 6, 8, 0, ERR)
+    DBL_ARG(dretArray, dret, 3, 50, 0, ERR)
 
     GET_STRING_UTF_CHARS(isCopy, objectName, objName)
     CPY_CSTRING_TO_CHARS(objName, objectNameIn)
 
     int32 retc = swe_heliacal_ut(tjdstart_ut, geopos, datm, dobs, objectNameIn,
                                  typeEvent, iflag, dret, serr);
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy1, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy2, datmArray, datm)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy3, dobsArray, dobs)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy4, dretArray, dret)
+    DBL_PUT(datmArray, datm)
+    DBL_PUT(dobsArray, dobs)
+    DBL_PUT(dretArray, dret)
     RLZ_STRING_UTF_CHARS(isCopy, objectName, objName)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -281,20 +411,18 @@ Java_swisseph_SwephExp_swe_1heliacal_1pheno_1ut(JNIEnv *env, jclass swephexp,
                                                 jdoubleArray darrArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
 
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, datmArray, datm)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy3, dobsArray, dobs)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy4, darrArray, darr)
+    DBL_ARG(geoposArray, geopos, 3, 3, 0, ERR)
+    DBL_ARG(datmArray, datm, 4, 8, 0, ERR)
+    DBL_ARG(dobsArray, dobs, 6, 8, 0, ERR)
+    DBL_ARG(darrArray, darr, 30, 50, 0, ERR)
 
     GET_STRING_UTF_CHARS(isCopy, objectName, objName)
     CPY_CSTRING_TO_CHARS(objName, objectNameIn)
 
     int32 retc = swe_heliacal_pheno_ut(tjd_ut, geopos, datm, dobs, objectNameIn, typeEvent, helflag, darr, serr);
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy1, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy2, datmArray, datm)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy3, dobsArray, dobs)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy4, darrArray, darr)
+    DBL_PUT(datmArray, datm)
+    DBL_PUT(dobsArray, dobs)
+    DBL_PUT(darrArray, darr)
     RLZ_STRING_UTF_CHARS(isCopy, objectName, objName)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -314,10 +442,10 @@ Java_swisseph_SwephExp_swe_1vis_1limit_1mag(JNIEnv *env, jclass swephexp,
                                             jdoubleArray dobsArray, jobject objectNameBuilder, jint helflag,
                                             jdoubleArray dretArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, datmArray, datm)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy3, dobsArray, dobs)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy4, dretArray, dret)
+    DBL_ARG(geoposArray, geopos, 3, 3, 0, ERR)
+    DBL_ARG(datmArray, datm, 4, 8, 0, ERR)
+    DBL_ARG(dobsArray, dobs, 6, 8, 0, ERR)
+    DBL_ARG(dretArray, dret, 8, 50, 0, ERR)
 
     jstring objectName = getBuilderString(env, objectNameBuilder);
     GET_STRING_UTF_CHARS(isCopy, objectName, objectname)
@@ -326,11 +454,9 @@ Java_swisseph_SwephExp_swe_1vis_1limit_1mag(JNIEnv *env, jclass swephexp,
     int32 retc = swe_vis_limit_mag(tjdut, geopos, datm, dobs, object_name, helflag, dret, serr);
 
     BUILDER_APPEND_IF_DIFF(objectNameBuilder, objectname, object_name)
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy1, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy2, datmArray, datm)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy3, dobsArray, dobs)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy4, dretArray, dret)
+    DBL_PUT(datmArray, datm)
+    DBL_PUT(dobsArray, dobs)
+    DBL_PUT(dretArray, dret)
     RLZ_STRING_UTF_CHARS(isCopy, objectName, objectname)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -352,18 +478,16 @@ Java_swisseph_SwephExp_swe_1heliacal_1angle(JNIEnv *env, jclass swephexp,
                                             jdouble mag, jdouble azi_obj, jdouble azi_sun, jdouble azi_moon,
                                             jdouble alt_moon, jdoubleArray dretArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, dgeoArray, dgeo)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, datmArray, datm)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy3, dobsArray, dobs)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy4, dretArray, dret)
+    DBL_ARG(dgeoArray, dgeo, 3, 3, 0, ERR)
+    DBL_ARG(datmArray, datm, 4, 8, 0, ERR)
+    DBL_ARG(dobsArray, dobs, 6, 8, 0, ERR)
+    DBL_ARG(dretArray, dret, 3, 50, 0, ERR)
 
     int32 retc = swe_heliacal_angle(tjdut, dgeo, datm, dobs,helflag, mag, azi_obj,
                                     azi_sun, azi_moon,alt_moon, dret, serr);
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy1, dgeoArray, dgeo)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy2, datmArray, datm)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy3, dobsArray, dobs)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy4, dretArray, dret)
+    DBL_PUT(datmArray, datm)
+    DBL_PUT(dobsArray, dobs)
+    DBL_PUT(dretArray, dret)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -385,18 +509,16 @@ Java_swisseph_SwephExp_swe_1topo_1arcus_1visionis(JNIEnv *env, jclass swephexp,
                                                   jdouble azi_sun, jdouble azi_moon, jdouble alt_moon,
                                                   jdoubleArray dretArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, dgeoArray, dgeo)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, datmArray, datm)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy3, dobsArray, dobs)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy4, dretArray, dret)
+    DBL_ARG(dgeoArray, dgeo, 3, 3, 0, ERR)
+    DBL_ARG(datmArray, datm, 4, 8, 0, ERR)
+    DBL_ARG(dobsArray, dobs, 6, 8, 0, ERR)
+    DBL_ARG(dretArray, dret, 1, 50, 0, ERR)
 
     int32 retc = swe_topo_arcus_visionis(tjdut, dgeo, datm, dobs,helflag, mag, azi_obj,
                                          alt_obj, azi_sun,azi_moon, alt_moon, dret, serr);
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy1, dgeoArray, dgeo)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy2, datmArray, datm)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy3, dobsArray, dobs)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy4, dretArray, dret)
+    DBL_PUT(datmArray, datm)
+    DBL_PUT(dobsArray, dobs)
+    DBL_PUT(dretArray, dret)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -462,7 +584,7 @@ Java_swisseph_SwephExp_swe_1get_1astro_1models(JNIEnv *env, jclass swephexp,
 JNIEXPORT jstring JNICALL
 Java_swisseph_SwephExp_swe_1version(JNIEnv *env, jclass swephexp) {
     char s[AS_MAXCH];
-    return (*env)->NewStringUTF(env, swe_version(s));
+    return newJString(env, swe_version(s));
 }
 
 /*
@@ -487,7 +609,7 @@ Java_swisseph_SwephExp_swe_1get_1denum(JNIEnv *env, jclass swephexp) {
 JNIEXPORT jstring JNICALL
 Java_swisseph_SwephExp_swe_1get_1library_1path(JNIEnv *env, jclass swephexp) {
     char s[AS_MAXCH];
-    return (*env)->NewStringUTF(env, swe_get_library_path(s));
+    return newJString(env, swe_get_library_path(s));
 }
 
 /*
@@ -501,11 +623,11 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1calc(JNIEnv *env, jclass swephexp, jdouble tjd, jint ipl,
                                  jint iflag, jdoubleArray xxArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy, xxArray, xx)
+    DBL_ARG(xxArray, xx, 6, 6, 0, ERR)
 
     int32 retc = swe_calc(tjd, ipl, iflag, xx, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy, xxArray, xx)
+    DBL_PUT(xxArray, xx)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -520,11 +642,11 @@ Java_swisseph_SwephExp_swe_1calc_1ut(JNIEnv *env, jclass swephexp, jdouble tjd_u
                                      jint iflag, jdoubleArray xxArray, jobject errBuilder) {
 
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy, xxArray, xx)
+    DBL_ARG(xxArray, xx, 6, 6, 0, ERR)
 
     int32 retc = swe_calc_ut(tjd_ut, ipl, iflag, xx, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy, xxArray, xx)
+    DBL_PUT(xxArray, xx)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -540,11 +662,11 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1calc_1pctr(JNIEnv *env, jclass swephexp, jdouble tjd, jint ipl,
                                        jint iplctr, jint iflag, jdoubleArray xxretArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy, xxretArray, xxret)
+    DBL_ARG(xxretArray, xxret, 6, 6, 0, ERR)
 
     int32 retc = swe_calc_pctr(tjd, ipl, iplctr, iflag, xxret, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy, xxretArray, xxret)
+    DBL_PUT(xxretArray, xxret)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -560,7 +682,7 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1fixstar(JNIEnv *env, jclass swephexp, jobject starNameBuilder, jdouble tjd,
                                     jint iflag, jdoubleArray xxArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, xxArray, xx)
+    DBL_ARG(xxArray, xx, 6, 6, 0, ERR)
 
     jstring starName = getBuilderString(env, starNameBuilder);
     GET_STRING_UTF_CHARS(isCopy, starName, starname)
@@ -570,7 +692,7 @@ Java_swisseph_SwephExp_swe_1fixstar(JNIEnv *env, jclass swephexp, jobject starNa
 
     BUILDER_APPEND_IF_DIFF(starNameBuilder, starname, star_name)
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isDblCopy, xxArray, xx)
+    DBL_PUT(xxArray, xx)
     RLZ_STRING_UTF_CHARS(isCopy, starName, starname)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -587,7 +709,7 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1fixstar_1ut(JNIEnv *env, jclass swephexp, jobject starNameBuilder, jdouble tjd_ut,
                                         jint iflag, jdoubleArray xxArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, xxArray, xx)
+    DBL_ARG(xxArray, xx, 6, 6, 0, ERR)
 
     jstring starName = getBuilderString(env, starNameBuilder);
     GET_STRING_UTF_CHARS(isCopy, starName, starname)
@@ -597,7 +719,7 @@ Java_swisseph_SwephExp_swe_1fixstar_1ut(JNIEnv *env, jclass swephexp, jobject st
 
     BUILDER_APPEND_IF_DIFF(starNameBuilder, starname, star_name)
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isDblCopy, xxArray, xx)
+    DBL_PUT(xxArray, xx)
     RLZ_STRING_UTF_CHARS(isCopy, starName, starname)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -614,7 +736,7 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1fixstar_1mag(JNIEnv *env, jclass swephexp, jobject starNameBuilder,
                                          jdoubleArray magArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, magArray, mag)
+    DBL_ARG(magArray, mag, 1, 1, 0, ERR)
 
     jstring starName = getBuilderString(env, starNameBuilder);
     GET_STRING_UTF_CHARS(isCopy, starName, starname)
@@ -624,7 +746,7 @@ Java_swisseph_SwephExp_swe_1fixstar_1mag(JNIEnv *env, jclass swephexp, jobject s
 
     BUILDER_APPEND_IF_DIFF(starNameBuilder, starname, star_name)
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isDblCopy, magArray, mag)
+    DBL_PUT(magArray, mag)
     RLZ_STRING_UTF_CHARS(isCopy, starName, starname)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -641,7 +763,7 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1fixstar2(JNIEnv *env, jclass swephexp, jobject starNameBuilder, jdouble tjd,
                                      jint iflag, jdoubleArray xxArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, xxArray, xx)
+    DBL_ARG(xxArray, xx, 6, 6, 0, ERR)
 
     jstring starName = getBuilderString(env, starNameBuilder);
     GET_STRING_UTF_CHARS(isCopy, starName, starname)
@@ -651,7 +773,7 @@ Java_swisseph_SwephExp_swe_1fixstar2(JNIEnv *env, jclass swephexp, jobject starN
 
     BUILDER_APPEND_IF_DIFF(starNameBuilder, starname, star_name)
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isDblCopy, xxArray, xx)
+    DBL_PUT(xxArray, xx)
     RLZ_STRING_UTF_CHARS(isCopy, starName, starname)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -668,7 +790,7 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1fixstar2_1ut(JNIEnv *env, jclass swephexp, jobject starNameBuilder, jdouble tjd_ut,
                                          jint iflag, jdoubleArray xxArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, xxArray, xx)
+    DBL_ARG(xxArray, xx, 6, 6, 0, ERR)
 
     jstring starName = getBuilderString(env, starNameBuilder);
     GET_STRING_UTF_CHARS(isCopy, starName, starname)
@@ -678,7 +800,7 @@ Java_swisseph_SwephExp_swe_1fixstar2_1ut(JNIEnv *env, jclass swephexp, jobject s
 
     BUILDER_APPEND_IF_DIFF(starNameBuilder, starname, star_name)
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isDblCopy, xxArray, xx)
+    DBL_PUT(xxArray, xx)
     RLZ_STRING_UTF_CHARS(isCopy, starName, starname)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -695,7 +817,7 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1fixstar2_1mag(JNIEnv *env, jclass swephexp, jobject starNameBuilder,
                                           jdoubleArray magArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, magArray, mag)
+    DBL_ARG(magArray, mag, 1, 1, 0, ERR)
 
     jstring starName = getBuilderString(env, starNameBuilder);
     GET_STRING_UTF_CHARS(isCopy, starName, starname)
@@ -705,7 +827,7 @@ Java_swisseph_SwephExp_swe_1fixstar2_1mag(JNIEnv *env, jclass swephexp, jobject 
 
     BUILDER_APPEND_IF_DIFF(starNameBuilder, starname, star_name)
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isDblCopy, magArray, mag)
+    DBL_PUT(magArray, mag)
     RLZ_STRING_UTF_CHARS(isCopy, starName, starname)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -728,7 +850,7 @@ Java_swisseph_SwephExp_swe_1close(JNIEnv *env, jclass swephexp) {
  */
 JNIEXPORT void JNICALL
 Java_swisseph_SwephExp_swe_1set_1ephe_1path(JNIEnv *env, jclass swephexp, jstring jEphePath) {
-    GET_STRING_UTF_CHARS(isCopy, jEphePath, ephePath)
+    GET_STRING_PATH_CHARS(isCopy, jEphePath, ephePath)
     //CPY_CSTRING_TO_CHARS(ephePath, ephe_path) SINCE: 2.10.03
 
     swe_set_ephe_path(ephePath);
@@ -751,7 +873,7 @@ Java_swisseph_SwephExp_swe_1set_1jpl_1file(JNIEnv *env, jclass swephexp, jstring
         return;
     }
 
-    GET_STRING_UTF_CHARS(isCopy, jplPath, jplFile)
+    GET_STRING_PATH_CHARS(isCopy, jplPath, jplFile)
     //CPY_CSTRING_TO_CHARS(jplFile, fname) SINCE: 2.10.03
 
     swe_set_jpl_file(jplFile);
@@ -769,7 +891,7 @@ Java_swisseph_SwephExp_swe_1get_1planet_1name(JNIEnv *env, jclass swephexp, jint
     char s[AS_MAXCH];
     jstring result = NULL;
     const char *pname = swe_get_planet_name(ipl, s);
-    if (NULL != pname) result = (*env)->NewStringUTF(env, pname);
+    if (NULL != pname) result = newJString(env, pname);
     return result;
 }
 
@@ -806,11 +928,11 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1get_1ayanamsa_1ex(JNIEnv *env, jclass swephexp, jdouble tjd_et, jint iflag,
                                               jdoubleArray dayaArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy, dayaArray, daya)
+    DBL_ARG(dayaArray, daya, 1, 1, 0, ERR)
 
     int32 retc = swe_get_ayanamsa_ex(tjd_et, iflag, daya, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy, dayaArray, daya)
+    DBL_PUT(dayaArray, daya)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -825,11 +947,11 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1get_1ayanamsa_1ex_1ut(JNIEnv *env, jclass swephexp, jdouble tjd_ut, jint iflag,
                                                   jdoubleArray dayaArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy, dayaArray, daya)
+    DBL_ARG(dayaArray, daya, 1, 1, 0, ERR)
 
     int32 retc = swe_get_ayanamsa_ex_ut(tjd_ut, iflag, daya, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy, dayaArray, daya)
+    DBL_PUT(dayaArray, daya)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -863,7 +985,7 @@ JNIEXPORT jstring JNICALL
 Java_swisseph_SwephExp_swe_1get_1ayanamsa_1name(JNIEnv *env, jclass swephexp, jint isidmode) {
     jstring result = NULL;
     const char *name = swe_get_ayanamsa_name(isidmode);
-    if (NULL != name) result = (*env)->NewStringUTF(env, name);
+    if (NULL != name) result = newJString(env, name);
     return result;
 }
 
@@ -878,19 +1000,17 @@ JNIEXPORT jstring JNICALL
 Java_swisseph_SwephExp_swe_1get_1current_1file_1data(JNIEnv *env, jclass swephexp, jint ifno,
                                                      jdoubleArray tfstartArray, jdoubleArray tfendArray,
                                                      jintArray denumArray) {
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, tfstartArray, tfstart)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, tfendArray, tfend)
-    GET_INT_ARRAY_ELEMENTS(isCopy, denumArray, denum)
+    DBL_ARG(tfstartArray, tfstart, 1, 1, 0, NULL)
+    DBL_ARG(tfendArray, tfend, 1, 1, 0, NULL)
 
     int32 sweph_denum[1] = {0};
     jstring result = NULL;
     const char *data = swe_get_current_file_data(ifno, tfstart, tfend, &sweph_denum[0]);
-    if (NULL != data) result = (*env)->NewStringUTF(env, data);
-    SET_INT_ARRAY_ELEMENTS(denumArray, denum, sweph_denum, 1)
+    if (NULL != data) result = newJString(env, data);
+    PUT_INT_ARRAY(denumArray, sweph_denum, 1)
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy1, tfstartArray, tfstart)
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy2, tfendArray, tfend)
-    RLZ_INT_ARRAY_ELEMENTS_OK(isCopy, denumArray, denum)
+    DBL_PUT(tfstartArray, tfstart)
+    DBL_PUT(tfendArray, tfend)
 
     return result;
 }
@@ -906,11 +1026,11 @@ Java_swisseph_SwephExp_swe_1date_1conversion(JNIEnv *env, jclass swephexp,
                                              jchar calendarType, jdoubleArray tjdArray) {
     /* calendarType - g[regorian]|j[ulian] */
     /* utime - universal time in hours (decimal) */
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy, tjdArray, tjd)
+    DBL_ARG(tjdArray, tjd, 1, 1, 0, ERR)
 
     int retc = swe_date_conversion(y, m, d, utime, calendarType, tjd);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy, tjdArray, tjd)
+    DBL_PUT(tjdArray, tjd)
     return retc;
 }
 
@@ -937,16 +1057,11 @@ Java_swisseph_SwephExp_swe_1revjul(JNIEnv *env, jclass swephexp, jdouble jd,
                                    jint gregflag, jintArray ymdArray, jdoubleArray utimeArray) {
     int ymd[3] = {0, 0, 0};
     double utimeLocal = 0;
-    GET_INT_ARRAY_ELEMENTS(isIntCopy, ymdArray, ymdOut)
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, utimeArray, utime)
 
     swe_revjul(jd, gregflag, &ymd[0], &ymd[1], &ymd[2], &utimeLocal);
 
-    SET_INT_ARRAY_ELEMENTS(ymdArray, ymdOut, ymd, 3)
-    SET_DBL_ARRAY_ELEMENTS(utimeArray, utime, &utimeLocal, 1)
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isDblCopy, utimeArray, utime)
-    RLZ_INT_ARRAY_ELEMENTS_OK(isIntCopy, ymdArray, ymdOut)
+    PUT_INT_ARRAY(ymdArray, ymd, 3)
+    PUT_DBL_ARRAY(utimeArray, &utimeLocal, 1)
 }
 
 /*
@@ -960,11 +1075,11 @@ Java_swisseph_SwephExp_swe_1utc_1to_1jd(JNIEnv *env, jclass swephexp, jint iyear
                                         jint gregflag, jdoubleArray dretArray,
                                         jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy, dretArray, dret)
+    DBL_ARG(dretArray, dret, 2, 2, 0, ERR)
 
     int32 retc = swe_utc_to_jd(iyear, imonth, iday, ihour, imin, dsec, gregflag, dret, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy, dretArray, dret)
+    DBL_PUT(dretArray, dret)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -978,19 +1093,14 @@ JNIEXPORT void JNICALL
 Java_swisseph_SwephExp_swe_1jdet_1to_1utc(JNIEnv *env, jclass swephexp,
                                           jdouble tjd_et, jint gregflag, jintArray ymdhmArray,
                                           jdoubleArray dsecArray) {
-    GET_INT_ARRAY_ELEMENTS(isIntCopy, ymdhmArray, ymdhmOut)
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, dsecArray, dsecOut)
 
     int32 ymdhm[5] = {0, 0, 0, 0, 0};
     double dsec = 0;
     swe_jdet_to_utc(tjd_et, gregflag, &ymdhm[0], &ymdhm[1],
                     &ymdhm[2], &ymdhm[3], &ymdhm[4], &dsec);
 
-    SET_INT_ARRAY_ELEMENTS(ymdhmArray, ymdhmOut, ymdhm, 5)
-    SET_DBL_ARRAY_ELEMENTS(dsecArray, dsecOut, &dsec, 1)
-
-    RLZ_INT_ARRAY_ELEMENTS_OK(isIntCopy, ymdhmArray, ymdhmOut)
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isDblCopy, dsecArray, dsecOut)
+    PUT_INT_ARRAY(ymdhmArray, ymdhm, 5)
+    PUT_DBL_ARRAY(dsecArray, &dsec, 1)
 }
 
 /*
@@ -1002,19 +1112,14 @@ JNIEXPORT void JNICALL
 Java_swisseph_SwephExp_swe_1jdut1_1to_1utc(JNIEnv *env, jclass swephexp,
                                            jdouble tjd_ut, jint gregflag, jintArray ymdhmArray,
                                            jdoubleArray dsecArray) {
-    GET_INT_ARRAY_ELEMENTS(isIntCopy, ymdhmArray, ymdhmOut)
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, dsecArray, dsecOut)
 
     int32 ymdhm[5] = {0, 0, 0, 0, 0};
     double dsec = 0;
     swe_jdut1_to_utc(tjd_ut, gregflag, &ymdhm[0], &ymdhm[1],
                      &ymdhm[2], &ymdhm[3], &ymdhm[4], &dsec);
 
-    SET_INT_ARRAY_ELEMENTS(ymdhmArray, ymdhmOut, ymdhm, 5)
-    SET_DBL_ARRAY_ELEMENTS(dsecArray, dsecOut, &dsec, 1)
-
-    RLZ_INT_ARRAY_ELEMENTS_OK(isIntCopy, ymdhmArray, ymdhmOut)
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isDblCopy, dsecArray, dsecOut)
+    PUT_INT_ARRAY(ymdhmArray, ymdhm, 5)
+    PUT_DBL_ARRAY(dsecArray, &dsec, 1)
 }
 
 /*
@@ -1026,19 +1131,14 @@ JNIEXPORT void JNICALL
 Java_swisseph_SwephExp_swe_1utc_1time_1zone(JNIEnv *env, jclass swephexp, jint iyear, jint imonth,
                                             jint iday, jint ihour, jint imin, jdouble dsec, jdouble d_timezone,
                                             jintArray ymdhmArray, jdoubleArray dsecArray) {
-    GET_INT_ARRAY_ELEMENTS(isIntCopy, ymdhmArray, ymdhmOut)
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, dsecArray, dsecOut)
 
     int32 ymdhm[5] = {0, 0, 0, 0, 0};
     double dsecOutLocal = 0;
     swe_utc_time_zone(iyear, imonth, iday, ihour, imin, dsec, d_timezone, &ymdhm[0],
                       &ymdhm[1], &ymdhm[2], &ymdhm[3], &ymdhm[4], &dsecOutLocal);
 
-    SET_INT_ARRAY_ELEMENTS(ymdhmArray, ymdhmOut, ymdhm, 5)
-    SET_DBL_ARRAY_ELEMENTS(dsecArray, dsecOut, &dsecOutLocal, 1)
-
-    RLZ_INT_ARRAY_ELEMENTS_OK(isIntCopy, ymdhmArray, ymdhmOut)
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isDblCopy, dsecArray, dsecOut)
+    PUT_INT_ARRAY(ymdhmArray, ymdhm, 5)
+    PUT_DBL_ARRAY(dsecArray, &dsecOutLocal, 1)
 }
 
 /*
@@ -1050,13 +1150,13 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1houses(JNIEnv *env, jclass swephexp, jdouble tjd_ut,
                                    jdouble geolat, jdouble geolon, jint hsys,
                                    jdoubleArray cuspsArray, jdoubleArray ascmcArray) {
-    GET_DOUBLE_ARRAY_ELEMENTS(isCuspsCopy, cuspsArray, cusps)
-    GET_DOUBLE_ARRAY_ELEMENTS(isAscmcCopy, ascmcArray, ascmc)
+    DBL_ARG(cuspsArray, cusps, (('G' == hsys || 'g' == hsys) ? 37 : 13), 40, 0, ERR)
+    DBL_ARG(ascmcArray, ascmc, 10, 10, 0, ERR)
 
     int retc = swe_houses(tjd_ut, geolat, geolon, hsys, cusps, ascmc);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCuspsCopy, cuspsArray, cusps)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isAscmcCopy, ascmcArray, ascmc)
+    DBL_PUT(cuspsArray, cusps)
+    DBL_PUT(ascmcArray, ascmc)
     return retc;
 }
 
@@ -1069,13 +1169,13 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1houses_1ex(JNIEnv *env, jclass swephexp, jdouble tjd_ut,
                                        jint iflag, jdouble geolat, jdouble geolon, jint hsys,
                                        jdoubleArray cuspsArray, jdoubleArray ascmcArray) {
-    GET_DOUBLE_ARRAY_ELEMENTS(isCuspsCopy, cuspsArray, cusps)
-    GET_DOUBLE_ARRAY_ELEMENTS(isAscmcCopy, ascmcArray, ascmc)
+    DBL_ARG(cuspsArray, cusps, (('G' == hsys || 'g' == hsys) ? 37 : 13), 40, 0, ERR)
+    DBL_ARG(ascmcArray, ascmc, 10, 10, 0, ERR)
 
     int retc = swe_houses_ex(tjd_ut, iflag, geolat, geolon, hsys, cusps, ascmc);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCuspsCopy, cuspsArray, cusps)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isAscmcCopy, ascmcArray, ascmc)
+    DBL_PUT(cuspsArray, cusps)
+    DBL_PUT(ascmcArray, ascmc)
     return retc;
 }
 
@@ -1094,17 +1194,17 @@ Java_swisseph_SwephExp_swe_1houses_1ex2(JNIEnv *env, jclass swephexp,
                                         jdoubleArray ascmcArray, jdoubleArray cuspSpeedArray,
                                         jdoubleArray ascmcSpeedArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, cuspsArray, cusps)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, ascmcArray, ascmc)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy3, cuspSpeedArray, cusp_speed)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy4, ascmcSpeedArray, ascmc_speed)
+    DBL_ARG(cuspsArray, cusps, (('G' == hsys || 'g' == hsys) ? 37 : 13), 40, 0, ERR)
+    DBL_ARG(ascmcArray, ascmc, 10, 10, 0, ERR)
+    DBL_ARG(cuspSpeedArray, cusp_speed, (('G' == hsys || 'g' == hsys) ? 37 : 13), 40, 1, ERR)
+    DBL_ARG(ascmcSpeedArray, ascmc_speed, 10, 10, 1, ERR)
 
     int retc = swe_houses_ex2(tjd_ut, iflag, geolat, geolon, hsys, cusps, ascmc, cusp_speed, ascmc_speed, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy1, cuspsArray, cusps)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy2, ascmcArray, ascmc)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy3, cuspSpeedArray, cusp_speed)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy4, ascmcSpeedArray, ascmc_speed)
+    DBL_PUT(cuspsArray, cusps)
+    DBL_PUT(ascmcArray, ascmc)
+    DBL_PUT(cuspSpeedArray, cusp_speed)
+    DBL_PUT(ascmcSpeedArray, ascmc_speed)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1120,13 +1220,13 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1houses_1armc(JNIEnv *env, jclass swephexp,
                                          jdouble armc, jdouble geolat, jdouble eps, jint hsys,
                                          jdoubleArray cuspArray, jdoubleArray ascmcArray) {
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, cuspArray, cusp)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, ascmcArray, ascmc)
+    DBL_ARG(cuspArray, cusp, (('G' == hsys || 'g' == hsys) ? 37 : 13), 40, 0, ERR)
+    DBL_ARG(ascmcArray, ascmc, 10, 10, 0, ERR)
 
     int retc = swe_houses_armc(armc, geolat, eps, hsys, cusp, ascmc);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy1, cuspArray, cusp)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy2, ascmcArray, ascmc)
+    DBL_PUT(cuspArray, cusp)
+    DBL_PUT(ascmcArray, ascmc)
 
     return retc;
 }
@@ -1145,17 +1245,17 @@ Java_swisseph_SwephExp_swe_1houses_1armc_1ex2(JNIEnv *env, jclass swephexp, jdou
                                               jdoubleArray ascmcArray, jdoubleArray cuspSpeedArray,
                                               jdoubleArray ascmcSpeedArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, cuspsArray, cusps)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, ascmcArray, ascmc)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy3, cuspSpeedArray, cusp_speed)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy4, ascmcSpeedArray, ascmc_speed)
+    DBL_ARG(cuspsArray, cusps, (('G' == hsys || 'g' == hsys) ? 37 : 13), 40, 0, ERR)
+    DBL_ARG(ascmcArray, ascmc, 10, 10, 0, ERR)
+    DBL_ARG(cuspSpeedArray, cusp_speed, (('G' == hsys || 'g' == hsys) ? 37 : 13), 40, 1, ERR)
+    DBL_ARG(ascmcSpeedArray, ascmc_speed, 10, 10, 1, ERR)
 
     int retc = swe_houses_armc_ex2(armc, geolat, eps, hsys, cusps, ascmc, cusp_speed, ascmc_speed, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy1, cuspsArray, cusps)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy2, ascmcArray, ascmc)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy3, cuspSpeedArray, cusp_speed)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy4, ascmcSpeedArray, ascmc_speed)
+    DBL_PUT(cuspsArray, cusps)
+    DBL_PUT(ascmcArray, ascmc)
+    DBL_PUT(cuspSpeedArray, cusp_speed)
+    DBL_PUT(ascmcSpeedArray, ascmc_speed)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1171,11 +1271,9 @@ JNIEXPORT jdouble JNICALL
 Java_swisseph_SwephExp_swe_1house_1pos(JNIEnv *env, jclass swephexp, jdouble armc, jdouble geolat,
                                        jdouble eps, jint hsys, jdoubleArray xpinArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy, xpinArray, xpin)
+    DBL_ARG(xpinArray, xpin, 2, 2, 0, 0)
 
     double house_pos = swe_house_pos(armc, geolat, eps, hsys, xpin, serr);
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy, xpinArray, xpin)
     ERR_BUILDER_APPEND_IF_SERR
     return house_pos;
 }
@@ -1189,7 +1287,7 @@ JNIEXPORT jstring JNICALL
 Java_swisseph_SwephExp_swe_1house_1name(JNIEnv *env, jclass swephexp, jint hsys) {
     jstring result = NULL;
     const char *house_name = swe_house_name(hsys);
-    if (NULL != house_name) result = (*env)->NewStringUTF(env, house_name);
+    if (NULL != house_name) result = newJString(env, house_name);
     return result;
 }
 
@@ -1207,8 +1305,8 @@ Java_swisseph_SwephExp_swe_1gauquelin_1sector(JNIEnv *env, jclass swephexp, jdou
                                               jdoubleArray geoposArray, jdouble atpress, jdouble attemp,
                                               jdoubleArray dgsectArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isDgsectCopy, dgsectArray, dgsect)
+    DBL_ARG(geoposArray, geopos, 3, 3, 0, ERR)
+    DBL_ARG(dgsectArray, dgsect, 1, 1, 0, ERR)
 
     jstring starName = getBuilderString(env, starNameBuilder);
     GET_STRING_UTF_CHARS(isCopy, starName, starname)
@@ -1217,9 +1315,7 @@ Java_swisseph_SwephExp_swe_1gauquelin_1sector(JNIEnv *env, jclass swephexp, jdou
     int32 retc = swe_gauquelin_sector(t_ut, ipl, star_name, iflag, imeth, geopos, atpress, attemp, dgsect, serr);
 
     BUILDER_APPEND_IF_DIFF(starNameBuilder, starname, star_name)
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isDgsectCopy, dgsectArray, dgsect)
+    DBL_PUT(dgsectArray, dgsect)
     RLZ_STRING_UTF_CHARS(isCopy, starName, starname)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -1236,13 +1332,13 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1sol_1eclipse_1where(JNIEnv *env, jclass swephexp, jdouble tjd, jint ifl,
                                                 jdoubleArray geoposArray, jdoubleArray attrArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isAttrCopy, attrArray, attr)
+    DBL_ARG(geoposArray, geopos, 2, 10, 0, ERR)
+    DBL_ARG(attrArray, attr, 20, 20, 0, ERR)
 
     int32 retc = swe_sol_eclipse_where(tjd, ifl, geopos, attr, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isAttrCopy, attrArray, attr)
+    DBL_PUT(geoposArray, geopos)
+    DBL_PUT(attrArray, attr)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1259,8 +1355,8 @@ Java_swisseph_SwephExp_swe_1lun_1occult_1where(JNIEnv *env, jclass swephexp, jdo
                                                jobject starNameBuilder, jint ifl, jdoubleArray geoposArray,
                                                jdoubleArray attrArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isAttrCopy, attrArray, attr)
+    DBL_ARG(geoposArray, geopos, 2, 10, 0, ERR)
+    DBL_ARG(attrArray, attr, 20, 20, 0, ERR)
 
     jstring starName = getBuilderString(env, starNameBuilder);
     GET_STRING_UTF_CHARS(isCopy, starName, starname)
@@ -1270,8 +1366,8 @@ Java_swisseph_SwephExp_swe_1lun_1occult_1where(JNIEnv *env, jclass swephexp, jdo
 
     BUILDER_APPEND_IF_DIFF(starNameBuilder, starname, star_name)
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isAttrCopy, attrArray, attr)
+    DBL_PUT(geoposArray, geopos)
+    DBL_PUT(attrArray, attr)
     RLZ_STRING_UTF_CHARS(isCopy, starName, starname)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -1288,13 +1384,11 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1sol_1eclipse_1how(JNIEnv *env, jclass swephexp, jdouble tjd, jint ifl,
                                               jdoubleArray geoposArray, jdoubleArray attrArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isAttrCopy, attrArray, attr)
+    DBL_ARG(geoposArray, geopos, 3, 3, 0, ERR)
+    DBL_ARG(attrArray, attr, 20, 20, 0, ERR)
 
     int32 retc = swe_sol_eclipse_how(tjd, ifl, geopos, attr, serr);
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isAttrCopy, attrArray, attr)
+    DBL_PUT(attrArray, attr)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1309,15 +1403,13 @@ Java_swisseph_SwephExp_swe_1sol_1eclipse_1when_1loc(JNIEnv *env, jclass swephexp
                                                     jint ifl, jdoubleArray geoposArray, jdoubleArray tretArray,
                                                     jdoubleArray attrArray, jint backward, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isTretCopy, tretArray, tret)
-    GET_DOUBLE_ARRAY_ELEMENTS(isAttrCopy, attrArray, attr)
+    DBL_ARG(geoposArray, geopos, 3, 3, 0, ERR)
+    DBL_ARG(tretArray, tret, 10, 10, 0, ERR)
+    DBL_ARG(attrArray, attr, 20, 20, 0, ERR)
 
     int32 retc = swe_sol_eclipse_when_loc(tjd_start, ifl, geopos, tret, attr, backward, serr);
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isTretCopy, tretArray, tret)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isAttrCopy, attrArray, attr)
+    DBL_PUT(tretArray, tret)
+    DBL_PUT(attrArray, attr)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1336,9 +1428,9 @@ Java_swisseph_SwephExp_swe_1lun_1occult_1when_1loc(JNIEnv *env, jclass swephexp,
                                                    jdoubleArray tretArray, jdoubleArray attrArray,
                                                    jint backward, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isTretCopy, tretArray, tret)
-    GET_DOUBLE_ARRAY_ELEMENTS(isAttrCopy, attrArray, attr)
+    DBL_ARG(geoposArray, geopos, 3, 3, 0, ERR)
+    DBL_ARG(tretArray, tret, 10, 10, 0, ERR)
+    DBL_ARG(attrArray, attr, 20, 20, 0, ERR)
 
     jstring starName = getBuilderString(env, starNameBuilder);
     GET_STRING_UTF_CHARS(isCopy, starName, starname)
@@ -1347,10 +1439,8 @@ Java_swisseph_SwephExp_swe_1lun_1occult_1when_1loc(JNIEnv *env, jclass swephexp,
     int32 retc = swe_lun_occult_when_loc(tjd_start, ipl, star_name, ifl, geopos, tret, attr, backward, serr);
 
     BUILDER_APPEND_IF_DIFF(starNameBuilder, starname, star_name)
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isTretCopy, tretArray, tret)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isAttrCopy, attrArray, attr)
+    DBL_PUT(tretArray, tret)
+    DBL_PUT(attrArray, attr)
     RLZ_STRING_UTF_CHARS(isCopy, starName, starname)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -1367,11 +1457,11 @@ Java_swisseph_SwephExp_swe_1sol_1eclipse_1when_1glob(JNIEnv *env, jclass swephex
                                                      jdoubleArray tretArray, jint backward,
                                                      jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy, tretArray, tret)
+    DBL_ARG(tretArray, tret, 10, 10, 0, ERR)
 
     int32 retc = swe_sol_eclipse_when_glob(tjd_start, ifl, ifltype, tret, backward, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy, tretArray, tret)
+    DBL_PUT(tretArray, tret)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1389,7 +1479,7 @@ Java_swisseph_SwephExp_swe_1lun_1occult_1when_1glob(JNIEnv *env, jclass swephexp
                                                     jobject starNameBuilder, jint ifl, jint ifltype,
                                                     jdoubleArray tretArray, jint backward, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isTretCopy, tretArray, tret)
+    DBL_ARG(tretArray, tret, 10, 10, 0, ERR)
 
     jstring starName = getBuilderString(env, starNameBuilder);
     GET_STRING_UTF_CHARS(isCopy, starName, starname)
@@ -1399,7 +1489,7 @@ Java_swisseph_SwephExp_swe_1lun_1occult_1when_1glob(JNIEnv *env, jclass swephexp
 
     BUILDER_APPEND_IF_DIFF(starNameBuilder, starname, star_name)
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isTretCopy, tretArray, tret)
+    DBL_PUT(tretArray, tret)
     RLZ_STRING_UTF_CHARS(isCopy, starName, starname)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -1416,13 +1506,11 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1lun_1eclipse_1how(JNIEnv *env, jclass swephexp, jdouble tjd_ut, jint ifl,
                                               jdoubleArray geoposArray, jdoubleArray attrArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isAttrCopy, attrArray, attr)
+    DBL_ARG(geoposArray, geopos, 3, 3, 1, ERR)
+    DBL_ARG(attrArray, attr, 20, 20, 0, ERR)
 
     int32 retc = swe_lun_eclipse_how(tjd_ut, ifl, geopos, attr, serr);
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isAttrCopy, attrArray, attr)
+    DBL_PUT(attrArray, attr)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1437,11 +1525,11 @@ Java_swisseph_SwephExp_swe_1lun_1eclipse_1when(JNIEnv *env, jclass swephexp, jdo
                                                jint ifl, jint ifltype, jdoubleArray tretArray,
                                                jint backward, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy, tretArray, tret)
+    DBL_ARG(tretArray, tret, 10, 10, 0, ERR)
 
     int32 retc = swe_lun_eclipse_when(tjd_start, ifl, ifltype, tret, backward, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy, tretArray, tret)
+    DBL_PUT(tretArray, tret)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1456,15 +1544,13 @@ Java_swisseph_SwephExp_swe_1lun_1eclipse_1when_1loc(JNIEnv *env, jclass swephexp
                                                     jint ifl, jdoubleArray geoposArray, jdoubleArray tretArray,
                                                     jdoubleArray attrArray, jint backward, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isTretCopy, tretArray, tret)
-    GET_DOUBLE_ARRAY_ELEMENTS(isAttrCopy, attrArray, attr)
+    DBL_ARG(geoposArray, geopos, 3, 3, 0, ERR)
+    DBL_ARG(tretArray, tret, 10, 10, 0, ERR)
+    DBL_ARG(attrArray, attr, 20, 20, 0, ERR)
 
     int32 retc = swe_lun_eclipse_when_loc(tjd_start, ifl, geopos, tret, attr, backward, serr);
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isTretCopy, tretArray, tret)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isAttrCopy, attrArray, attr)
+    DBL_PUT(tretArray, tret)
+    DBL_PUT(attrArray, attr)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1480,11 +1566,11 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1pheno(JNIEnv *env, jclass swephexp, jdouble tjd, jint ipl,
                                   jint iflag, jdoubleArray attrArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy, attrArray, attr)
+    DBL_ARG(attrArray, attr, 20, 20, 0, ERR)
 
     int32 retc = swe_pheno(tjd, ipl, iflag, attr, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy, attrArray, attr)
+    DBL_PUT(attrArray, attr)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1500,11 +1586,11 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1pheno_1ut(JNIEnv *env, jclass swephexp, jdouble tjd_ut, jint ipl,
                                       jint iflag, jdoubleArray attrArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy, attrArray, attr)
+    DBL_ARG(attrArray, attr, 20, 20, 0, ERR)
 
     int32 retc = swe_pheno_ut(tjd_ut, ipl, iflag, attr, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy, attrArray, attr)
+    DBL_PUT(attrArray, attr)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1534,11 +1620,11 @@ JNIEXPORT jdouble JNICALL
 Java_swisseph_SwephExp_swe_1refrac_1extended(JNIEnv *env, jclass swephexp, jdouble inalt, jdouble geoalt,
                                              jdouble atpress, jdouble attemp, jdouble lapse_rate,
                                              jint calc_flag, jdoubleArray dretArray) {
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy, dretArray, dret)
+    DBL_ARG(dretArray, dret, 4, 20, 1, 0)
 
     double rex = swe_refrac_extended(inalt, geoalt, atpress, attemp, lapse_rate, calc_flag, dret);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy, dretArray, dret)
+    DBL_PUT(dretArray, dret)
     return rex;
 }
 
@@ -1565,15 +1651,12 @@ JNIEXPORT void JNICALL
 Java_swisseph_SwephExp_swe_1azalt(JNIEnv *env, jclass swephexp, jdouble tjd_ut, jint calc_flag,
                                   jdoubleArray geoposArray, jdouble atpress, jdouble attemp,
                                   jdoubleArray xinArray, jdoubleArray xazArray) {
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, xinArray, xin)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy3, xazArray, xaz)
+    DBL_ARG(geoposArray, geopos, 3, 3, 0, )
+    DBL_ARG(xinArray, xin, 2, 3, 0, )
+    DBL_ARG(xazArray, xaz, 3, 3, 0, )
 
     swe_azalt(tjd_ut, calc_flag, geopos, atpress, attemp, xin, xaz);
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy1, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy2, xinArray, xin)
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy3, xazArray, xaz)
+    DBL_PUT(xazArray, xaz)
 }
 
 /*
@@ -1586,15 +1669,12 @@ Java_swisseph_SwephExp_swe_1azalt(JNIEnv *env, jclass swephexp, jdouble tjd_ut, 
 JNIEXPORT void JNICALL
 Java_swisseph_SwephExp_swe_1azalt_1rev(JNIEnv *env, jclass swephexp, jdouble tjd_ut, jint calc_flag,
                                        jdoubleArray geoposArray, jdoubleArray xinArray, jdoubleArray xoutArray) {
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, xinArray, xin)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy3, xoutArray, xout)
+    DBL_ARG(geoposArray, geopos, 3, 3, 0, )
+    DBL_ARG(xinArray, xin, 2, 2, 0, )
+    DBL_ARG(xoutArray, xout, 2, 3, 0, )
 
     swe_azalt_rev(tjd_ut, calc_flag, geopos, xin, xout);
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy1, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy2, xinArray, xin)
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy3, xoutArray, xout)
+    DBL_PUT(xoutArray, xout)
 }
 
 /*
@@ -1611,8 +1691,8 @@ Java_swisseph_SwephExp_swe_1rise_1trans_1true_1hor(JNIEnv *env, jclass swephexp,
                                                    jdoubleArray geoposArray, jdouble atpress, jdouble attemp,
                                                    jdouble horhgt, jdoubleArray tretArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isTretCopy, tretArray, tret)
+    DBL_ARG(geoposArray, geopos, 3, 3, 0, ERR)
+    DBL_ARG(tretArray, tret, 1, 2, 0, ERR)
 
     jstring starName = getBuilderString(env, starNameBuilder);
     GET_STRING_UTF_CHARS(isCopy, starName, starname)
@@ -1622,9 +1702,7 @@ Java_swisseph_SwephExp_swe_1rise_1trans_1true_1hor(JNIEnv *env, jclass swephexp,
                                          rsmi, geopos, atpress, attemp, horhgt, tret, serr);
 
     BUILDER_APPEND_IF_DIFF(starNameBuilder, starname, star_name)
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isTretCopy, tretArray, tret)
+    DBL_PUT(tretArray, tret)
     RLZ_STRING_UTF_CHARS(isCopy, starName, starname)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -1645,8 +1723,8 @@ Java_swisseph_SwephExp_swe_1rise_1trans(JNIEnv *env, jclass swephexp, jdouble tj
                                         jdouble attemp, jdoubleArray tretArray,
                                         jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    GET_DOUBLE_ARRAY_ELEMENTS(isTretCopy, tretArray, tret)
+    DBL_ARG(geoposArray, geopos, 3, 3, 0, ERR)
+    DBL_ARG(tretArray, tret, 1, 2, 0, ERR)
 
     jstring starName = getBuilderString(env, starNameBuilder);
     GET_STRING_UTF_CHARS(isCopy, starName, starname)
@@ -1655,9 +1733,7 @@ Java_swisseph_SwephExp_swe_1rise_1trans(JNIEnv *env, jclass swephexp, jdouble tj
     int32 retc = swe_rise_trans(tjd_ut, ipl, star_name, epheflag, rsmi, geopos, atpress, attemp, tret, serr);
 
     BUILDER_APPEND_IF_DIFF(starNameBuilder, starname, star_name)
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isGeoposCopy, geoposArray, geopos)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isTretCopy, tretArray, tret)
+    DBL_PUT(tretArray, tret)
     RLZ_STRING_UTF_CHARS(isCopy, starName, starname)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
@@ -1676,17 +1752,17 @@ Java_swisseph_SwephExp_swe_1nod_1aps(JNIEnv *env, jclass swephexp, jdouble tjd_e
                                      jint method, jdoubleArray xnascArray, jdoubleArray xndscArray,
                                      jdoubleArray xperiArray, jdoubleArray xapheArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, xnascArray, xnasc)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, xndscArray, xndsc)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy3, xperiArray, xperi)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy4, xapheArray, xaphe)
+    DBL_ARG(xnascArray, xnasc, 6, 6, 1, ERR)
+    DBL_ARG(xndscArray, xndsc, 6, 6, 1, ERR)
+    DBL_ARG(xperiArray, xperi, 6, 6, 1, ERR)
+    DBL_ARG(xapheArray, xaphe, 6, 6, 1, ERR)
 
     int32 retc = swe_nod_aps(tjd_et, ipl, iflag, method, xnasc, xndsc, xperi, xaphe, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy1, xnascArray, xnasc)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy2, xndscArray, xndsc)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy3, xperiArray, xperi)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy4, xapheArray, xaphe)
+    DBL_PUT(xnascArray, xnasc)
+    DBL_PUT(xndscArray, xndsc)
+    DBL_PUT(xperiArray, xperi)
+    DBL_PUT(xapheArray, xaphe)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1704,17 +1780,17 @@ Java_swisseph_SwephExp_swe_1nod_1aps_1ut(JNIEnv *env, jclass swephexp, jdouble t
                                          jint method, jdoubleArray xnascArray, jdoubleArray xndscArray,
                                          jdoubleArray xperiArray, jdoubleArray xapheArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, xnascArray, xnasc)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, xndscArray, xndsc)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy3, xperiArray, xperi)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy4, xapheArray, xaphe)
+    DBL_ARG(xnascArray, xnasc, 6, 6, 1, ERR)
+    DBL_ARG(xndscArray, xndsc, 6, 6, 1, ERR)
+    DBL_ARG(xperiArray, xperi, 6, 6, 1, ERR)
+    DBL_ARG(xapheArray, xaphe, 6, 6, 1, ERR)
 
     int32 retc = swe_nod_aps_ut(tjd_ut, ipl, iflag, method, xnasc, xndsc, xperi, xaphe, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy1, xnascArray, xnasc)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy2, xndscArray, xndsc)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy3, xperiArray, xperi)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy4, xapheArray, xaphe)
+    DBL_PUT(xnascArray, xnasc)
+    DBL_PUT(xndscArray, xndsc)
+    DBL_PUT(xperiArray, xperi)
+    DBL_PUT(xapheArray, xaphe)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1730,11 +1806,11 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1get_1orbital_1elements(JNIEnv *env, jclass swephexp, jdouble tjd_et, jint ipl,
                                                    jint iflag, jdoubleArray dretArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, dretArray, dret)
+    DBL_ARG(dretArray, dret, 17, 50, 0, ERR)
 
     int32 retc = swe_get_orbital_elements(tjd_et, ipl, iflag, dret, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isDblCopy, dretArray, dret)
+    DBL_PUT(dretArray, dret)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1753,15 +1829,15 @@ Java_swisseph_SwephExp_swe_1orbit_1max_1min_1true_1distance(JNIEnv *env, jclass 
                                                             jdoubleArray dminArray, jdoubleArray dtrueArray,
                                                             jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, dmaxArray, dmax)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, dminArray, dmin)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy3, dtrueArray, dtrue)
+    DBL_ARG(dmaxArray, dmax, 1, 1, 0, ERR)
+    DBL_ARG(dminArray, dmin, 1, 1, 0, ERR)
+    DBL_ARG(dtrueArray, dtrue, 1, 1, 0, ERR)
 
     int32 retc = swe_orbit_max_min_true_distance(tjd_et, ipl, iflag, dmax, dmin, dtrue, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy1, dmaxArray, dmax)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy2, dminArray, dmin)
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy3, dtrueArray, dtrue)
+    DBL_PUT(dmaxArray, dmax)
+    DBL_PUT(dminArray, dmin)
+    DBL_PUT(dtrueArray, dtrue)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1803,11 +1879,11 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1time_1equ(JNIEnv *env, jclass swephexp, jdouble tjd,
                                       jdoubleArray teArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, teArray, te)
+    DBL_ARG(teArray, te, 1, 1, 0, ERR)
 
     int32 retc = swe_time_equ(tjd, te, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isDblCopy, teArray, te)
+    DBL_PUT(teArray, te)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1823,11 +1899,11 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1lmt_1to_1lat(JNIEnv *env, jclass swephexp, jdouble tjd_lmt, jdouble geolon,
                                          jdoubleArray tjdLatArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, tjdLatArray, tjd_lat)
+    DBL_ARG(tjdLatArray, tjd_lat, 1, 1, 0, ERR)
 
     int32 retc = swe_lmt_to_lat(tjd_lmt, geolon, tjd_lat, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isDblCopy, tjdLatArray, tjd_lat)
+    DBL_PUT(tjdLatArray, tjd_lat)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1843,11 +1919,11 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1lat_1to_1lmt(JNIEnv *env, jclass swephexp, jdouble tjd_lat, jdouble geolon,
                                          jdoubleArray tjdLmtArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, tjdLmtArray, tjd_lmt)
+    DBL_ARG(tjdLmtArray, tjd_lmt, 1, 1, 0, ERR)
 
     int32 retc = swe_lat_to_lmt(tjd_lat, geolon, tjd_lmt, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isDblCopy, tjdLmtArray, tjd_lmt)
+    DBL_PUT(tjdLmtArray, tjd_lmt)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -1898,13 +1974,11 @@ Java_swisseph_SwephExp_swe_1set_1interpolate_1nut(JNIEnv *env, jclass swephexp, 
 JNIEXPORT void JNICALL
 Java_swisseph_SwephExp_swe_1cotrans(JNIEnv *env, jclass swephexp,
                                     jdoubleArray xpoArray, jdoubleArray xpnArray, jdouble eps) {
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, xpoArray, xpo)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, xpnArray, xpn)
+    DBL_ARG(xpoArray, xpo, 3, 3, 0, )
+    DBL_ARG(xpnArray, xpn, 3, 3, 0, )
 
     swe_cotrans(xpo, xpn, eps);
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy1, xpoArray, xpo)
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy2, xpnArray, xpn)
+    DBL_PUT(xpnArray, xpn)
 }
 
 /*
@@ -1917,13 +1991,11 @@ Java_swisseph_SwephExp_swe_1cotrans(JNIEnv *env, jclass swephexp,
 JNIEXPORT void JNICALL
 Java_swisseph_SwephExp_swe_1cotrans_1sp(JNIEnv *env, jclass swephexp,
                                         jdoubleArray xpoArray, jdoubleArray xpnArray, jdouble eps) {
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, xpoArray, xpo)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, xpnArray, xpn)
+    DBL_ARG(xpoArray, xpo, 6, 6, 0, )
+    DBL_ARG(xpnArray, xpn, 6, 6, 0, )
 
     swe_cotrans_sp(xpo, xpn, eps);
-
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy1, xpoArray, xpo)
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy2, xpnArray, xpn)
+    DBL_PUT(xpnArray, xpn)
 }
 
 /*
@@ -2020,22 +2092,15 @@ Java_swisseph_SwephExp_swe_1deg_1midp(JNIEnv *env, jclass swephexp, jdouble x1, 
 JNIEXPORT void JNICALL
 Java_swisseph_SwephExp_swe_1split_1deg(JNIEnv *env, jclass swephexp, jdouble ddeg, jint roundflag,
                                        jintArray iDmsArray, jdoubleArray dSfrArray, jintArray iSgnArray) {
-    GET_INT_ARRAY_ELEMENTS(isInt1Copy, iDmsArray, dmsOut)
-    GET_INT_ARRAY_ELEMENTS(isInt2Copy, iSgnArray, sgnOut)
-    GET_DOUBLE_ARRAY_ELEMENTS(isDblCopy, dSfrArray, sfrOut)
 
     int32 dmss[4] = {0, 0, 0, 0};
     double scfr[1] = {0};
 
     swe_split_deg(ddeg, roundflag, &dmss[0], &dmss[1], &dmss[2], &scfr[0], &dmss[3]);
 
-    SET_INT_ARRAY_ELEMENTS(iDmsArray, dmsOut, dmss, 3)
-    SET_INT_ARRAY_ELEMENTS(iSgnArray, sgnOut, &dmss[3], 1)
-    SET_DBL_ARRAY_ELEMENTS(dSfrArray, sfrOut, scfr, 1)
-
-    RLZ_INT_ARRAY_ELEMENTS_OK(isInt1Copy, iDmsArray, dmsOut)
-    RLZ_INT_ARRAY_ELEMENTS_OK(isInt2Copy, iSgnArray, sgnOut)
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isDblCopy, dSfrArray, sfrOut)
+    PUT_INT_ARRAY(iDmsArray, dmss, 3)
+    PUT_INT_ARRAY(iSgnArray, &dmss[3], 1)
+    PUT_DBL_ARRAY(dSfrArray, scfr, 1)
 }
 
 /*
@@ -2117,13 +2182,13 @@ JNIEXPORT jdouble JNICALL
 Java_swisseph_SwephExp_swe_1mooncross_1node(JNIEnv *env, jclass swephexp, jdouble jd_et, jint flag,
                                             jdoubleArray xlonArray, jdoubleArray xlatArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, xlonArray, xlon)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, xlatArray, xlat)
+    DBL_ARG(xlonArray, xlon, 1, 1, 0, 0)
+    DBL_ARG(xlatArray, xlat, 1, 1, 0, 0)
 
     double juldate = swe_mooncross_node(jd_et, flag, xlon, xlat, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy1, xlonArray, xlon)
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy2, xlatArray, xlat)
+    DBL_PUT(xlonArray, xlon)
+    DBL_PUT(xlatArray, xlat)
     ERR_BUILDER_APPEND_IF_SERR
     return juldate;
 }
@@ -2139,13 +2204,13 @@ JNIEXPORT jdouble JNICALL
 Java_swisseph_SwephExp_swe_1mooncross_1node_1ut(JNIEnv *env, jclass swephexp, jdouble jd_ut, jint flag,
                                                 jdoubleArray xlonArray, jdoubleArray xlatArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, xlonArray, xlon)
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy2, xlatArray, xlat)
+    DBL_ARG(xlonArray, xlon, 1, 1, 0, 0)
+    DBL_ARG(xlatArray, xlat, 1, 1, 0, 0)
 
     double juldate = swe_mooncross_node_ut(jd_ut, flag, xlon, xlat, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy1, xlonArray, xlon)
-    RLZ_DOUBLE_ARRAY_ELEMENTS_OK(isCopy2, xlatArray, xlat)
+    DBL_PUT(xlonArray, xlon)
+    DBL_PUT(xlatArray, xlat)
     ERR_BUILDER_APPEND_IF_SERR
     return juldate;
 }
@@ -2161,11 +2226,11 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1helio_1cross(JNIEnv *env, jclass swephexp, jint ipl, jdouble x2cross, jdouble jd_et,
                                          jint iflag, jint dir, jdoubleArray jdCrossArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, jdCrossArray, jd_cross)
+    DBL_ARG(jdCrossArray, jd_cross, 1, 1, 0, ERR)
 
     int32 retc = swe_helio_cross(ipl, x2cross, jd_et, iflag, dir, jd_cross, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy1, jdCrossArray, jd_cross)
+    DBL_PUT(jdCrossArray, jd_cross)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -2181,11 +2246,11 @@ JNIEXPORT jint JNICALL
 Java_swisseph_SwephExp_swe_1helio_1cross_1ut(JNIEnv *env, jclass swephexp, jint ipl, jdouble x2cross, jdouble jd_ut,
                                          jint iflag, jint dir, jdoubleArray jdCrossArray, jobject errBuilder) {
     DEFINE_CHAR_SERR
-    GET_DOUBLE_ARRAY_ELEMENTS(isCopy1, jdCrossArray, jd_cross)
+    DBL_ARG(jdCrossArray, jd_cross, 1, 1, 0, ERR)
 
     int32 retc = swe_helio_cross_ut(ipl, x2cross, jd_ut, iflag, dir, jd_cross, serr);
 
-    RLZ_DOUBLE_ARRAY_ELEMENTS(isCopy1, jdCrossArray, jd_cross)
+    DBL_PUT(jdCrossArray, jd_cross)
     ERR_BUILDER_APPEND_IF_SERR
     return retc;
 }
@@ -2319,7 +2384,7 @@ Java_swisseph_SwephExp_swe_1cs2timestr(JNIEnv *env, jclass swephexp, jint t,
     char a[AS_MAXCH];
     *a = '\0';
     const char *str = swe_cs2timestr(t, (int) sep, JNI_TRUE == suppressZero, a);
-    return (*env)->NewStringUTF(env, NULL != str ? str : a);
+    return newJString(env, NULL != str ? str : a);
 }
 
 /*
@@ -2335,7 +2400,7 @@ Java_swisseph_SwephExp_swe_1cs2lonlatstr(JNIEnv *env, jclass swephexp, jint t,
     char s[AS_MAXCH];
     *s = '\0';
     const char *str = swe_cs2lonlatstr(t, (char) pchar, (char) mchar, s);
-    return (*env)->NewStringUTF(env, NULL != str ? str : s);
+    return newJString(env, NULL != str ? str : s);
 }
 
 /*
@@ -2350,5 +2415,5 @@ Java_swisseph_SwephExp_swe_1cs2degstr(JNIEnv *env, jclass swephexp, jint t) {
     char a[AS_MAXCH];
     *a = '\0';
     const char *str = swe_cs2degstr(t, a);
-    return (*env)->NewStringUTF(env, NULL != str ? str : a);
+    return newJString(env, NULL != str ? str : a);
 }
