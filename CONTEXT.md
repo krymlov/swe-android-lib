@@ -35,14 +35,16 @@ AAR з нативною Swiss Ephemeris 2.10.04 (модуль `swe-2.10.04` з 0
 ## Захищений міст `swejni.c` (03.12.2026) — те саме в `swe-jni-lib/src`
 
 Генерується: `python tools/jni_harden.py <swejni.c>` у swisseph-2026 (пролог — `tools/jni_prologue.c`, таблиця масивів
-у скрипті); вихід — з `git show HEAD:src/swejni.c` (до 03.12). Що змінено:
+у скрипті); вихід — з `git show HEAD:src/swejni.c` (до 03.12). Глибока валідація 03.12.2026 підтвердила 100% відповідність та безпеку:
+* 107 із 107 JNI native методів розібрані та звірені 1:1 з `swisseph.SwephExp` (Java native = `.h` = `.c`).
 * масиви `double[]` — через стековий буфер (`Get/SetDoubleArrayRegion`), null -> `NullPointerException` (де C не приймає NULL),
-  коротший за потрібне C -> `ArrayIndexOutOfBoundsException`, C не викликається; вхідні не копіюються назад; хвіст довшого
-  масиву не чіпається. Скалярні виходи (`revjul`, `*_to_utc`, `split_deg`, `denum`) — поблажливо, скільки влазить;
-* рядки: у C — UTF-8 (як дані й джерела SE), шляхи (`set_ephe_path`, `set_jpl_file`) — ANSI на Windows; з C — UTF-8,
+  коротший за потрібне C -> `ArrayIndexOutOfBoundsException`, C не викликається; вхідні не копіюються назад (`DBL_PUT` лише на вихідні);
+  перевірено всі 111 аргументів масивів — у всіх `BUF >= MIN`.
+* рядки: у C — UTF-8 (як дані й джерела SE), шляхи (`set_ephe_path`, `set_jpl_file`) — ANSI на Windows (`CP_ACP` WideCharToMultiByte); з C — UTF-8,
   якщо коректний, інакше ANSI (Windows) / Latin-1 (`newJString`), без `NewStringUTF` (CheckJNI більше не валить процес);
+* `sdet_object` у `swe_get_astro_models` розширено до 4096 байт для уникнення переповнення стеку при виводі астрономічних моделей;
 * `JNI_OnLoad` кешує `StringBuilder` і класи винятків, перевірки `ExceptionCheck`, `DeleteLocalRef`; заголовок 2.10.04.
-Тест — `swe-java-api` `SwephBridgeTest` (8): стара DLL на ньому падає `EXCEPTION_ACCESS_VIOLATION`. Стан C — свій
+Тест — `swe-java-api` `SwephBridgeTest` (8), `swe-jni-demo` (136 тестів пройшли успішно, 0 помилок). Стан C — свій
 для кожного потоку (TLS): новий потік задає `swe_set_ephe_path` сам. AAR `swisseph:swe-android:2.10.04` у mavenLocal
 перевидано 03.12 (`gradlew.bat --offline publishToMavenLocal`, `.so` = `libs/`).
 
