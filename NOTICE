@@ -11,6 +11,9 @@ this project uses it under the GNU AGPL. The ephemeris files (*.se1) are part of
 Swiss Ephemeris and keep their copyright notices.
 
   Swiss Ephemeris source code: https://github.com/aloistr/swisseph
-  Java port and JNI bridge:    https://github.com/krymlov/swe-java-lib
+  Java port and JNI bridge:    https://github.com/krymlov/swe-java-api
+                               https://github.com/krymlov/swe-java-lib
                                https://github.com/krymlov/swe-jni-lib
   Android library:             https://github.com/krymlov/swe-android-lib
+  Android demo app:            https://github.com/krymlov/swe-android-demo
+  Android CLI app:             https://github.com/krymlov/swe-android-cli
