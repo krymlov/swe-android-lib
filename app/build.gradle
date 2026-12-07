@@ -94,6 +94,31 @@ afterEvaluate {
                 groupId project.property('AAR_GROUP_ID')
                 version project.property('AAR_VERSION')
                 from components.release
+                pom {
+                    name = 'swe-android-lib'
+                    description = 'Swiss Ephemeris for Android: the C library (JNI) and its Java API as an AAR'
+                    url = 'https://github.com/krymlov/swe-android-lib'
+                    licenses {
+                        license {
+                            name = 'GNU Affero General Public License v3.0 or later'
+                            url = 'https://www.gnu.org/licenses/agpl-3.0.html'
+                            distribution = 'repo'
+                            comments = 'Swiss Ephemeris (c) Astrodienst AG is dual-licensed: AGPL or Swiss Ephemeris Professional License; this project uses the AGPL. See LICENSE and NOTICE.'
+                        }
+                    }
+                    developers {
+                        developer {
+                            id = 'krymlov'
+                            name = 'Yura Krymlov'
+                            url = 'https://github.com/krymlov'
+                        }
+                    }
+                    scm {
+                        url = 'https://github.com/krymlov/swe-android-lib'
+                        connection = 'scm:git:https://github.com/krymlov/swe-android-lib.git'
+                        developerConnection = 'scm:git:git@github.com:krymlov/swe-android-lib.git'
+                    }
+                }
             }
         }
     }

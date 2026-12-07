@@ -1,0 +1,16 @@
+swe-android-lib
+Copyright (C) 2020-2026 the swe-android-lib authors (see the git history).
+
+Licensed under the GNU Affero General Public License, version 3 or (at your option)
+any later version (see LICENSE). SPDX-License-Identifier: AGPL-3.0-or-later
+Source code: https://github.com/krymlov/swe-android-lib
+
+This project uses the Swiss Ephemeris, Copyright (C) 1997 - 2021 Astrodienst AG, Switzerland.
+The Swiss Ephemeris is dual-licensed (GNU AGPL or Swiss Ephemeris Professional License);
+this project uses it under the GNU AGPL. The ephemeris files (*.se1) are part of the
+Swiss Ephemeris and keep their copyright notices.
+
+  Swiss Ephemeris source code: https://github.com/aloistr/swisseph
+  Java port and JNI bridge:    https://github.com/krymlov/swe-java-lib
+                               https://github.com/krymlov/swe-jni-lib
+  Android library:             https://github.com/krymlov/swe-android-lib

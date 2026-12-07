@@ -9,13 +9,12 @@ Added:
 - swejni.c
 - swejni.h
 
-# Swiss Ephemeris License
+## License
 
-Please make sure before you use the project you are familiar with the Swiss Ephemeris License
-- https://www.astro.com/swisseph/swephinfo_e.htm
-- https://www.astro.com/swisseph/secont_e.pdf
+This project is licensed under the GNU Affero General Public License v3.0 or later (SPDX: AGPL-3.0-or-later): see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-If you want the Swiss Ephemeris Free Edition for your software project, please proceed as follows:
-- make sure you understand the License conditions
-- download the software
-- start programming
+It uses the [Swiss Ephemeris](https://github.com/aloistr/swisseph) (Copyright (C) Astrodienst AG, Switzerland),
+which is dual-licensed: GNU AGPL or Swiss Ephemeris Professional License. This project uses it under the AGPL.
+Software that includes this project must be distributed under the AGPL with its complete source code
+(for network services too, AGPL section 13), unless the Swiss Ephemeris Professional License applies:
+see https://www.astro.com/swisseph/swephinfo_e.htm.
