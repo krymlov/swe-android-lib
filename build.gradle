@@ -2,8 +2,27 @@ plugins {
     id 'com.android.library' version '9.5.3' apply false
     id 'org.jetbrains.kotlin.android' version '2.4.21' apply false
 }
+
+def setupRamDiskJunction(String name) {
+    def temp = System.getenv('TEMP')
+    if (temp == null) return
+    def targetDir = new File(new File(temp, "apps"), rootProject.name + "/" + name)
+    if (!targetDir.exists()) {
+        targetDir.mkdirs()
+    }
+    def localDir = new File(rootDir, name)
+    if (!java.nio.file.Files.exists(localDir.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+        providers.exec {
+            commandLine "cmd", "/c", "mklink", "/J", localDir.absolutePath, targetDir.absolutePath
+            ignoreExitValue = true
+        }.result.get()
+    }
+}
+
+['build', 'build-test'].each { setupRamDiskJunction(it) }
+
 allprojects {
-    layout.buildDirectory.set(file("${System.getProperty("java.io.tmpdir")}/apps-aars/${rootProject.name}/${project.name}"))
+    layout.buildDirectory = file("${rootDir}/build/${project.name}")
 }
 
 task clean(type: Delete) {
