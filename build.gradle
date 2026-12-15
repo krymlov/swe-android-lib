@@ -6,7 +6,7 @@ plugins {
 def setupRamDiskJunction(String name) {
     def temp = System.getenv('TEMP')
     if (temp == null) return
-    def targetDir = new File(new File(temp, "aars"), rootProject.name + "/" + name)
+    def targetDir = new File(new File(temp, "apps"), rootProject.name + "/" + name)
     if (!targetDir.exists()) {
         targetDir.mkdirs()
     }
